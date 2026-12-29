@@ -26,7 +26,7 @@ const feeds = { // cada operador atualiza ao seu ritmo e falha de forma independ
 };
 let mode = 'all';
 try { mode = localStorage.getItem('op') ?? mode; } catch {}
-if (!feeds[mode] && mode !== 'none') mode = 'all'; // 'none': só postos de carregamento
+if (!feeds[mode]) mode = 'all';
 const shows = op => mode === 'all' || mode === op;
 const opOf = x => x?.op ?? 'stcp';
 let view = { type: 'home' }, viewToken = 0;
@@ -34,7 +34,7 @@ let favs = [];
 try { favs = JSON.parse(localStorage.getItem('favs')) ?? []; } catch {}
 
 const map = new maplibregl.Map({
-  container: 'map', center: [-8.615, 41.158], zoom: 12.5, attributionControl: { compact: true, customAttribution: 'Transportes: STCP, Porto Digital, UNIR/TMP via GO Hub da TML (CC BY 4.0), Metro do Porto, CP. Carregamento: Mobi.E / NAP Portugal' }, fadeDuration: 0,
+  container: 'map', center: [-8.615, 41.158], zoom: 12.5, attributionControl: { compact: true, customAttribution: 'Transportes: STCP, Porto Digital, UNIR/TMP via GO Hub da TML (CC BY 4.0), Metro do Porto, CP' }, fadeDuration: 0,
   style: `https://tiles.openfreemap.org/styles/${dark ? 'dark' : 'positron'}`,
 });
 map.addControl(new maplibregl.NavigationControl({ showCompass: false }), 'top-right');
@@ -57,41 +57,6 @@ function nextStops(bus) {
     if (extra < min) { min = extra; best = i; }
   }
   return ids.slice(best, best + 6);
-}
-
-// ---------- Postos de carregamento ----------
-const EV_NETS = { mobie: 'Mobi.E', tesla: 'Tesla', continente: 'Continente' };
-const EV_COLORS = { free: '#1b7f45', busy: '#b85c00', off: '#6b7682' };
-let evOn = new Set(), evSites = null, evLive = null, evAsked = 0, evLoading = null;
-try { evOn = new Set((JSON.parse(localStorage.getItem('ev')) ?? []).filter(n => EV_NETS[n])); } catch {}
-const evNeeded = () => evOn.size > 0 || view.type === 'ev' || favs.some(id => id.startsWith('ev:'));
-const evFresh = () => evLive && Date.now() + clockSkew - evLive.at < 60 * 60_000; // estado com mais de uma hora já não serve
-
-async function loadEv() {
-  if (!evNeeded()) return;
-  evLoading ??= loadJson('/data-ev.json').then(d => { evSites = new Map(d.sites.map(s => [s.id, s])); drawEv(); }).catch(e => { evLoading = null; console.error(e); });
-  await evLoading;
-  if (Date.now() - evAsked < 120_000) return;
-  evAsked = Date.now();
-  try { const r = await fetch('/api/ev'); if (!r.ok) throw new Error(r.status); evLive = await r.json(); }
-  catch (e) { evAsked -= 90_000; console.warn('Estado dos postos indisponível', e); }
-  drawEv();
-}
-function evCount(s) {
-  const st = (evFresh() && evLive.states[s.id]) || 'U'.repeat(s.points.length), n = c => st.split(c).length - 1;
-  return { free: n('A'), busy: n('C'), off: n('O') + n('P'), unknown: n('U'), total: s.points.length };
-}
-const evState = c => (c.free ? 'free' : c.busy ? 'busy' : 'off');
-const evText = c => (c.free ? `${c.free} de ${c.total} ${c.total === 1 ? 'livre' : 'livres'}` : c.busy ? 'Sem tomadas livres' : c.unknown ? 'Estado desconhecido' : 'Fora de serviço');
-const evKw = kw => (kw ? `${String(kw).replace('.', ',')} kW` : 'Potência não indicada');
-
-const saveEv = () => { try { localStorage.setItem('ev', JSON.stringify([...evOn])); } catch {} };
-function drawEv() {
-  if (!evSites || !map.getSource('ev')) return;
-  map.getSource('ev').setData(fc([...evSites.values()].filter(s => evOn.has(s.net) || (view.type === 'ev' && view.id === s.id)).map(s => {
-    const c = evCount(s);
-    return point(s.lon, s.lat, { id: s.id, icon: `ev-${s.net}-${evState(c)}`, label: `${c.free}/${c.total}`, on: view.type === 'ev' && view.id === s.id });
-  })));
 }
 
 // ---------- Mapa ----------
@@ -296,29 +261,13 @@ function drawStops() {
   map.getSource('stops').setData(fc(Object.entries(net.stops).filter(([, s]) => shows(opOf(s))).map(([id, s]) => point(s.lon, s.lat, { id, name: s.name }))));
 }
 
-// Quadrados, para não se confundirem com os autocarros: raio, T ou C conforme a rede, e cor conforme o estado
-function evIcons() {
-  for (const net of [...Object.keys(EV_NETS), 'cluster']) for (const [state, fill] of Object.entries(net === 'cluster' ? { all: '#33506b' } : EV_COLORS)) {
-    const c = document.createElement('canvas'), g = c.getContext('2d');
-    c.width = c.height = 52;
-    g.beginPath(); g.roundRect(3, 3, 46, 46, 12); g.fillStyle = fill; g.fill(); g.lineWidth = 4; g.strokeStyle = '#fff'; g.stroke();
-    g.fillStyle = '#fff';
-    if (net === 'mobie') { g.beginPath(); [[29, 9], [14, 29], [24, 29], [22, 43], [38, 22], [28, 22]].forEach(p => g.lineTo(...p)); g.closePath(); g.fill(); }
-    else if (net !== 'cluster') { g.font = 'bold 30px system-ui, sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(net === 'tesla' ? 'T' : 'C', 26, 28); }
-    map.addImage(`ev-${net}-${state}`, g.getImageData(0, 0, 52, 52), { pixelRatio: 2 });
-  }
-}
-
 function setupLayers() {
   const c = document.createElement('canvas'); c.width = c.height = 32;
   const g = c.getContext('2d');
   g.beginPath(); g.moveTo(16, 3); g.lineTo(27, 26); g.lineTo(5, 26); g.closePath(); g.fill();
   map.addImage('bus-direction', g.getImageData(0, 0, 32, 32), { sdf: true, pixelRatio: 2 });
 
-  evIcons();
   for (const s of ['route', 'stops', 'route-stops', 'buses']) map.addSource(s, { type: 'geojson', data: fc([]) });
-  map.addSource('ev', { type: 'geojson', data: fc([]), cluster: true, clusterMaxZoom: 12, clusterRadius: 45 });
-  drawEv();
   drawStops();
 
   const ink = dark ? '#dfe6ec' : '#33414e', paper = dark ? '#171c22' : '#ffffff';
@@ -327,17 +276,14 @@ function setupLayers() {
   map.addLayer({ id: 'stops', type: 'circle', source: 'stops', minzoom: 14, paint: stopPaint });
   map.addLayer({ id: 'route-stops', type: 'circle', source: 'route-stops', paint: { ...stopPaint, 'circle-radius': ['case', ['get', 'on'], 11, 5], 'circle-color': ['case', ['get', 'on'], dark ? '#7bb8f0' : '#0f5fa8', paper] } });
   map.addLayer({ id: 'stop-names', type: 'symbol', source: 'stops', minzoom: 15.5, layout: { 'text-field': ['get', 'name'], 'text-font': ['Noto Sans Regular'], 'text-size': 12, 'text-anchor': 'top', 'text-offset': [0, .8] }, paint: { 'text-color': ink, 'text-halo-color': paper, 'text-halo-width': 1.5 } });
-  map.addLayer({ id: 'ev-clusters', type: 'symbol', source: 'ev', filter: ['has', 'point_count'], layout: { 'icon-image': 'ev-cluster-all', 'icon-size': 1.15, 'icon-allow-overlap': true, 'text-field': ['get', 'point_count_abbreviated'], 'text-font': ['Noto Sans Bold'], 'text-size': 11, 'text-allow-overlap': true }, paint: { 'text-color': '#ffffff' } });
-  map.addLayer({ id: 'ev', type: 'symbol', source: 'ev', filter: ['!', ['has', 'point_count']], layout: { 'icon-image': ['get', 'icon'], 'icon-size': ['case', ['get', 'on'], 1.5, 1], 'symbol-sort-key': ['case', ['get', 'on'], 1, 0], 'icon-allow-overlap': true, 'text-field': ['step', ['zoom'], '', 14, ['get', 'label']], 'text-font': ['Noto Sans Bold'], 'text-size': 11, 'text-anchor': 'top', 'text-offset': [0, 1.2], 'text-optional': true }, paint: { 'text-color': ink, 'text-halo-color': paper, 'text-halo-width': 1.5 } });
   map.addLayer({ id: 'buses', type: 'circle', source: 'buses', paint: { 'circle-radius': ['case', ['get', 'on'], 17, 13], 'circle-color': ['case', ['get', 'est'], '#ffffff', ['get', 'color']], 'circle-stroke-color': ['case', ['get', 'est'], ['get', 'color'], ['get', 'on'], ink, '#ffffff'], 'circle-stroke-width': ['case', ['get', 'est'], 3.5, ['get', 'on'], 3, 1.5] } });
   map.addLayer({ id: 'bus-names', type: 'symbol', source: 'buses', layout: { 'icon-image': 'bus-direction', 'icon-rotate': ['get', 'bearing'], 'icon-rotation-alignment': 'map', 'icon-offset': [0, -18], 'icon-allow-overlap': true, 'icon-ignore-placement': true, 'text-field': ['get', 'name'], 'text-font': ['Noto Sans Bold'], 'text-size': ['case', ['>', ['length', ['get', 'name']], 3], 9.5, 11], 'text-allow-overlap': true, 'text-ignore-placement': true }, paint: { 'icon-color': ['get', 'color'], 'text-color': ['get', 'text'] } });
 
-  const hits = ['buses', 'ev', 'ev-clusters', 'route-stops', 'stops'];
+  const hits = ['buses', 'route-stops', 'stops'];
   map.on('click', e => {
     const hit = map.queryRenderedFeatures([[e.point.x - 6, e.point.y - 6], [e.point.x + 6, e.point.y + 6]], { layers: hits });
     const f = hits.map(l => hit.find(x => x.layer.id === l)).find(Boolean);
-    if (f?.layer.id === 'ev-clusters') map.getSource('ev').getClusterExpansionZoom(f.properties.cluster_id).then(zoom => map.easeTo({ center: f.geometry.coordinates, zoom, animate: !still.matches }));
-    else if (f) go({ type: { buses: 'bus', ev: 'ev' }[f.layer.id] ?? 'stop', id: String(f.properties.id) }, false);
+    if (f) go({ type: f.layer.id === 'buses' ? 'bus' : 'stop', id: String(f.properties.id) }, false);
   });
   map.on('mousemove', e => { map.getCanvas().style.cursor = map.queryRenderedFeatures(e.point, { layers: hits }).length ? 'pointer' : ''; });
 }
@@ -350,11 +296,10 @@ function go(next, move = true) {
   view = next; viewToken++;
   if (view.type === 'bus') { const b = buses.find(x => x.id === view.id); view.route = b?.route; view.fleet = b?.fleet; }
   const ps = drawRoute();
-  dirty = true; drawEv(); render();
+  dirty = true; render();
   content.scrollTop = 0;
   if (!move) return;
   if (view.type === 'stop') { const s = net.stops[view.id]; fly(s.lon, s.lat, 16); }
-  if (view.type === 'ev') { const s = evSites?.get(view.id); if (s) fly(s.lon, s.lat, 15.5); }
   if (view.type === 'bus') { const b = buses.find(x => x.id === view.id); if (b) fly(b.lon, b.lat, 15); }
   if (view.type === 'line' && ps.length) {
     const box = new maplibregl.LngLatBounds();
@@ -369,48 +314,10 @@ const stopLabel = id => `${feeds[opOf(net.stops[id])].label} ${stopCode(id)}`.tr
 const stopLines = s => { const all = s.routes.map(r => route(r).name); return all.slice(0, 12).join(', ') + (all.length > 12 ? ` e mais ${all.length - 12}` : ''); };
 const stopRow = id => `<button class="row" data-go="stop" data-id="${esc(id)}"><span class="grow">${esc(net.stops[id].name)}<br><span class="soft">${esc(stopLabel(id))} · ${esc(stopLines(net.stops[id]))}</span></span></button>`;
 
-const evRow = s => { const c = evCount(s); return `<button class="row" data-go="ev" data-id="${esc(s.id)}"><span class="grow">${esc(s.name)}<br><span class="soft">${esc([EV_NETS[s.net], s.net === 'mobie' && s.op, s.addr].filter(Boolean).join(' · '))}</span></span><span class="soft"><span class="dot" style="--c:${EV_COLORS[evState(c)]}"></span>${evText(c)}</span></button>`; };
-const evAge = at => { const m = Math.max(0, Math.round((Date.now() + clockSkew - at) / 60_000)); return m < 1 ? 'agora mesmo' : `há ${m} min`; };
-function evHome() {
-  if (!evOn.size) return mode === 'none' ? '<p>Escolhe pelo menos uma rede em "Carregar" para veres postos no mapa.</p>' : '';
-  const legend = [['free', 'com tomadas livres'], ['busy', 'tudo ocupado'], ['off', 'avariado ou sem informação']].map(([k, t]) => `<span class="dot" style="--c:${EV_COLORS[k]}"></span>${t}`).join('<br>');
-  return `<h3>Postos de carregamento</h3><p class="soft note">${legend}</p><p class="soft note">${evFresh() ? `Estado comunicado ${evAge(evLive.at)}.` : 'Estado das tomadas indisponível de momento.'} Toca num posto para veres potências e preços.</p>`;
-}
-
-async function renderEv() {
-  const s = evSites?.get(view.id), token = viewToken;
-  if (!s) { content.innerHTML = `${back}<p>Este posto já não consta da lista.</p>`; return; }
-  const id = `ev:${s.id}`, c = evCount(s);
-  const top = `${back}<div class="top"><div class="grow"><h2>${esc(s.name)}</h2><span class="soft">${esc([EV_NETS[s.net], s.net === 'mobie' && s.op].filter(Boolean).join(' · '))}</span></div><button class="link" data-fav="${esc(id)}">${favs.includes(id) ? 'Remover favorito' : 'Guardar'}</button></div>
-    <p class="soft">${esc([s.addr, s.city].filter(Boolean).join(', '))}</p>`;
-  const end = `<p><a href="https://www.google.com/maps/dir/?api=1&destination=${s.lat},${s.lon}" target="_blank" rel="noopener">Direções no Google Maps</a></p>`;
-  content.innerHTML = top + (view.html ?? `<p>${evText(c)}</p>`) + end;
-  let html;
-  try {
-    const r = await fetch(`/api/ev/${encodeURIComponent(s.id)}`);
-    if (!r.ok) throw new Error(r.status);
-    const live = await r.json(), kinds = new Map(), euro = (n, unit) => n > 0 && `${n.toLocaleString('pt-PT', { minimumFractionDigits: 2, maximumFractionDigits: 3 })} ${unit}`;
-    if (live.now - live.at > 60 * 60_000) live.points.forEach(p => { p[0] = 'U'; });
-    s.points.forEach(([, kw, plug], i) => {
-      const [state, kwh, min, flat] = live.points[i] ?? ['U'], price = [euro(kwh, '€/kWh'), euro(min, '€/min'), euro(flat, '€ por sessão')].filter(Boolean).join(' + ');
-      const k = `${kw}|${plug}|${price}`;
-      if (!kinds.has(k)) kinds.set(k, { kw, plug, price, st: '' });
-      kinds.get(k).st += state;
-    });
-    html = [...kinds.values()].sort((a, b) => b.kw - a.kw).map(k => {
-      const n = x => k.st.split(x).length - 1, c = { free: n('A'), busy: n('C'), off: n('O') + n('P'), unknown: n('U'), total: k.st.length };
-      return `<div class="row"><span class="grow">${esc(evKw(k.kw))} · ${esc(k.plug)}<br><span class="soft">${[esc(k.price) || 'Tarifa não indicada', c.off && `${c.off} fora de serviço`].filter(Boolean).join(' · ')}</span></span><span class="time"><span class="dot" style="--c:${EV_COLORS[evState(c)]}"></span>${evText(c)}</span></div>`;
-    }).join('') + `<p class="soft">Estado comunicado ${evAge(live.at)}. São as tarifas publicadas pelo operador: ${s.net === 'mobie' ? 'na Mobi.E podem acrescer a energia, taxas e IVA' : 'confirma o preço final na app dele'}.</p>`;
-  } catch { html = '<p class="late">Não foi possível obter o estado das tomadas.</p>'; }
-  if (token !== viewToken || $('#search').value.trim()) return;
-  view.html = html;
-  content.innerHTML = top + html + end;
-}
-
 function render() {
   const q = plain($('#search').value.trim());
   if (q) return renderSearch(q);
-  ({ home: renderHome, line: renderLine, bus: renderBus, stop: renderStop, ev: renderEv })[view.type]();
+  ({ home: renderHome, line: renderLine, bus: renderBus, stop: renderStop })[view.type]();
 }
 
 const lineIds = () => Object.keys(net.routes).filter(id => shows(opOf(net.routes[id]))).sort((a, b) => route(a).name.localeCompare(route(b).name, 'pt', { numeric: true }));
@@ -418,8 +325,8 @@ const lineIds = () => Object.keys(net.routes).filter(id => shows(opOf(net.routes
 function renderHome() {
   const count = {};
   buses.forEach(b => { count[b.route] = (count[b.route] ?? 0) + 1; });
-  const active = lineIds().filter(id => count[id]), known = favs.filter(id => net.stops[id]), evFavs = favs.flatMap(id => (id.startsWith('ev:') && evSites?.get(id.slice(3))) || []);
-  content.innerHTML = `${known.length || mode !== 'none' ? '<h3>Paragens favoritas</h3>' : ''}${known.map(stopRow).join('') || (mode === 'none' ? '' : '<p class="soft">Abre uma paragem e guarda-a para a teres aqui.</p>')}${evFavs.length ? `<h3>Postos favoritos</h3>${evFavs.map(evRow).join('')}` : ''}${evHome()}
+  const active = lineIds().filter(id => count[id]), known = favs.filter(id => net.stops[id]);
+  content.innerHTML = `<h3>Paragens favoritas</h3>${known.map(stopRow).join('') || '<p class="soft">Abre uma paragem e guarda-a para a teres aqui.</p>'}
     ${Object.keys(feeds).filter(shows).map(op => `<h3>${timed(op) ? `Linhas ${SITES[op][0]}` : `Linhas ${feeds[op].label} a circular agora`}</h3>${notes(op)}
     <div class="lines">${(timed(op) ? lineIds() : active).filter(id => opOf(net.routes[id]) === op).map(id => `<button data-go="line" data-id="${esc(id)}" title="${esc(route(id).long)}" style="padding:0">${badge(route(id))}</button>`).join('') || '<p class="soft">Sem autocarros localizados neste momento.</p>'}</div>`).join('')}`;
 }
@@ -428,10 +335,8 @@ function renderSearch(q) {
   const lines = lineIds().filter(id => plain(`${id} ${route(id).name} ${route(id).long}`).includes(q)).slice(0, 8);
   const stops = Object.keys(net.stops).filter(id => shows(opOf(net.stops[id])) && plain(`${net.stops[id].name} ${id}`).includes(q))
     .sort((a, b) => (plain(b) === q) - (plain(a) === q) || net.stops[a].name.localeCompare(net.stops[b].name, 'pt')).slice(0, 25);
-  const posts = [...(evSites?.values() ?? [])].filter(s => evOn.has(s.net) && plain(`${s.name} ${s.addr} ${s.city} ${s.op} ${EV_NETS[s.net]}`).includes(q))
-    .map(s => [s, dist([s.lon, s.lat], map.getCenter().toArray())]).sort((a, b) => a[1] - b[1]).slice(0, 15).map(x => x[0]); // primeiro os mais próximos do centro do mapa
-  content.innerHTML = lines.map(id => `<button class="row" data-go="line" data-id="${esc(id)}">${badge(route(id))}<span class="grow">${esc(route(id).long)}</span></button>`).join('') + stops.map(stopRow).join('') + (posts.length ? `<h3>Postos de carregamento</h3>${posts.map(evRow).join('')}` : '')
-    || `<p class="soft">Nada encontrado. ${mode === 'none' ? 'Experimenta a morada, a localidade ou o operador. A pesquisa só inclui as redes ligadas em "Carregar".' : 'Experimenta o número da linha, o nome da paragem ou o código dela.'}</p>`;
+  content.innerHTML = lines.map(id => `<button class="row" data-go="line" data-id="${esc(id)}">${badge(route(id))}<span class="grow">${esc(route(id).long)}</span></button>`).join('') + stops.map(stopRow).join('')
+    || '<p class="soft">Nada encontrado. Experimenta o número da linha, o nome da paragem ou o código dela.</p>';
 }
 
 const busRow = b => `<button class="row" data-go="bus" data-id="${esc(b.id)}"><span class="grow">${esc(patternOf(b)?.head ?? 'Destino desconhecido')}<br><span class="soft">${b.est ? (b.num ? `Comboio ${esc(b.num)}` : 'Posição estimada') : b.fleet ? `Autocarro ${esc(b.fleet)}` : 'Autocarro'}</span></span><span class="soft">${b.est ? delayText(b.late ? lateNow(b) / 60 : null) : speedText(b)}</span></button>`;
@@ -502,12 +407,6 @@ $('#search').addEventListener('input', () => net && render());
 
 // ---------- Atualização ----------
 function status() {
-  if (mode === 'none') {
-    const n = evSites ? [...evSites.values()].filter(s => evOn.has(s.net)).length : 0;
-    $('#status').className = '';
-    $('#status').textContent = evOn.size && !evSites ? 'A carregar…' : `${n.toLocaleString('pt-PT')} ${n === 1 ? 'posto' : 'postos'}`;
-    return;
-  }
   const on = Object.keys(feeds).filter(shows), lost = on.filter(op => Date.now() - feeds[op].ok > 45_000);
   $('#status').className = lost.length ? 'error' : '';
   $('#status').textContent = lost.length ? `Sem ligação: ${lost.map(op => feeds[op].label).join(' e ')}`
@@ -546,8 +445,6 @@ function show() {
 
 async function refresh() {
   const due = Object.keys(feeds).filter(shows).map(op => feeds[op]).filter(f => Date.now() - f.tried > f.poll - 500);
-  const ev = loadEv(); // não atrasa os autocarros
-  if (mode === 'none') await ev;
   await Promise.all(due.map(fetchFeed));
   show();
 }
@@ -572,34 +469,18 @@ function loadNet(op) {
 const favPrefix = { unir: 'prg:', metro: 'metro:', cp: 'cp:' };
 const loadNeeded = () => Promise.all(Object.keys(favPrefix).filter(op => shows(op) || favs.some(id => id.startsWith(favPrefix[op]))).map(loadNet));
 
-for (const input of document.querySelectorAll('#ev input')) {
-  input.checked = evOn.has(input.value);
-  input.addEventListener('change', async () => {
-    if (input.checked) evOn.add(input.value); else evOn.delete(input.value);
-    saveEv();
-    if (!net) return;
-    drawEv(); render(); status();
-    await loadEv();
-    render(); status();
-  });
-}
-
 for (const input of document.querySelectorAll('#ops input')) {
   input.checked = input.value === mode;
   input.addEventListener('change', async () => {
     mode = input.value;
     try { localStorage.setItem('op', mode); } catch {}
-    if (mode === 'none' && !evOn.size) { // sem nenhuma rede escolhida o mapa ficaria vazio
-      evOn = new Set(Object.keys(EV_NETS)); saveEv();
-      for (const i of document.querySelectorAll('#ev input')) i.checked = true;
-    }
     if (!net) return;
     $('#status').textContent = 'A carregar…';
     await loadNeeded();
     if (mode !== input.value) return; // entretanto escolheu-se outro
     drawStops();
     const current = view.type === 'stop' ? net.stops[view.id] : net.routes[view.type === 'line' ? view.id : view.route];
-    if (view.type !== 'home' && view.type !== 'ev' && !shows(opOf(current))) go({ type: 'home' });
+    if (view.type !== 'home' && !shows(opOf(current))) go({ type: 'home' });
     await refresh();
   });
 }
