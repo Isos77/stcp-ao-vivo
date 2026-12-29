@@ -14,16 +14,15 @@ $('#theme select').addEventListener('change', e => {
 });
 matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => { if (window.theme === 'auto') location.reload(); });
 const mobile = matchMedia('(max-width: 640px)');
-const still = matchMedia('(prefers-reduced-motion: reduce)');
 const content = $('#content');
 
-let net, buses = [], shown = new Map(), clockSkew = 0, lastOk = 0;
+let net, buses = [], clockSkew = 0, lastOk = 0;
 let view = { type: 'home' }, viewToken = 0;
 let favs = [];
 try { favs = JSON.parse(localStorage.getItem('favs')) ?? []; } catch {}
 
 const map = new maplibregl.Map({
-  container: 'map', center: [-8.615, 41.158], zoom: 12.5, attributionControl: { compact: true },
+  container: 'map', center: [-8.615, 41.158], zoom: 12.5, attributionControl: { compact: true }, fadeDuration: 0,
   style: `https://tiles.openfreemap.org/styles/${dark ? 'dark' : 'positron'}`,
 });
 map.addControl(new maplibregl.NavigationControl({ showCompass: false }), 'top-right');
@@ -54,22 +53,79 @@ function visibleBuses() {
   return r ? buses.filter(b => b.route === r) : buses;
 }
 
-function drawBuses() {
-  const list = visibleBuses(), from = shown, start = performance.now();
-  const to = new Map(list.map(b => [b.id, [b.lon, b.lat]]));
-  const frame = now => {
-    if (shown !== to) return; // chegou uma atualização mais recente
-    const k = still.matches ? 1 : Math.min(1, (now - start) / 1500);
-    map.getSource('buses').setData(fc(list.map(b => {
-      const a = from.get(b.id), z = to.get(b.id), jump = !a || dist(a, z) > 1500;
-      const r = route(b.route);
-      const p = jump ? z : [a[0] + (z[0] - a[0]) * k, a[1] + (z[1] - a[1]) * k];
-      return point(p[0], p[1], { id: b.id, name: r.name, color: color(r.color), text: color(r.text), bearing: b.bearing, on: view.type === 'bus' && view.id === b.id });
-    })));
-    if (k < 1) requestAnimationFrame(frame);
-  };
-  shown = to;
+// Cada autocarro desliza da posição onde está desenhado até à última recebida, seguindo o percurso
+// da linha. Chega lá mais ou menos quando vem a posição seguinte, por isso nunca passa à frente do GPS.
+const tracks = new Map();
+const still = matchMedia('(prefers-reduced-motion: reduce)');
+
+function measured(p) { // distância acumulada, em metros, em cada ponto do percurso
+  if (!p.at) { p.at = [0]; for (let i = 1; i < p.line.length; i++) p.at.push(p.at[i - 1] + dist(p.line[i - 1], p.line[i])); }
+  return p;
+}
+
+// Ponto do percurso mais próximo; "near" desempata quando a linha passa duas vezes na mesma rua
+function project(p, pos, near) {
+  let best = null;
+  for (let i = 1; i < p.line.length; i++) {
+    const a = p.line[i - 1], b = p.line[i], dx = (b[0] - a[0]) * 84_000, dy = (b[1] - a[1]) * 111_000, len2 = dx * dx + dy * dy;
+    const t = len2 ? Math.max(0, Math.min(1, ((pos[0] - a[0]) * 84_000 * dx + (pos[1] - a[1]) * 111_000 * dy) / len2)) : 0;
+    const off = dist(pos, [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]), s = p.at[i - 1] + Math.sqrt(len2) * t;
+    const cost = off + (near == null ? 0 : Math.abs(s - near) * 0.05);
+    if (!best || cost < best.cost) best = { s, off, cost };
+  }
+  return best && best.off < 40 ? best.s : null;
+}
+
+function along(p, s) {
+  let lo = 1, hi = p.at.length - 1;
+  while (lo < hi) { const mid = (lo + hi) >> 1; if (p.at[mid] < s) lo = mid + 1; else hi = mid; }
+  const a = p.line[lo - 1], b = p.line[lo], k = Math.min(1, Math.max(0, (s - p.at[lo - 1]) / (p.at[lo] - p.at[lo - 1] || 1)));
+  return { pos: [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k], bearing: (Math.atan2((b[0] - a[0]) * 84_000, (b[1] - a[1]) * 111_000) * 180 / Math.PI + 360) % 360 };
+}
+
+function place(t, now) {
+  const k = Math.min(1, (now - t.start) / t.ms);
+  if (t.path && t.s1 != null) { t.s = t.s0 + (t.s1 - t.s0) * k; return along(t.path, t.s); }
+  t.s = null;
+  return { pos: [t.from[0] + (t.to[0] - t.from[0]) * k, t.from[1] + (t.to[1] - t.from[1]) * k], bearing: t.bearing };
+}
+
+function track(every) {
+  const now = performance.now(), ids = new Set(buses.map(b => b.id));
+  for (const id of tracks.keys()) if (!ids.has(id)) tracks.delete(id);
+  for (const b of buses) {
+    const gps = [b.lon, b.lat], old = tracks.get(b.id);
+    if (old && dist(old.gps, gps) < 1) { if (now - old.changed > every * 2500) old.speed = 0; continue; }
+    const path = net.patterns[b.pattern]?.line.length > 1 ? measured(net.patterns[b.pattern]) : null;
+    const here = old && place(old, now), jump = !old || still.matches || dist(here.pos, gps) > 1500;
+    let s1 = path ? project(path, gps, old?.s) : null, s0 = s1;
+    if (!jump && s1 != null) {
+      s0 = old.path === path && old.s != null ? old.s : project(path, here.pos, s1);
+      if (s0 != null && s1 < s0 && s0 - s1 < 60) s1 = s0; // oscilação do GPS: espera em vez de recuar
+      if (s0 == null || s1 < s0 || s1 - s0 > 1500) s0 = s1 = null; // fora do percurso: segue a direito
+    }
+    // A velocidade usa as posições recebidas, não a animação
+    const seconds = old ? (now - old.changed) / 1000 : 0;
+    const speed = old && !jump ? Math.round(dist(old.gps, gps) / Math.max(seconds, every * 0.8) * 3.6) : null;
+    tracks.set(b.id, { gps, path, s0, s1, s: s0, from: jump ? gps : here.pos, to: gps, bearing: b.bearing, start: now, ms: jump ? 1 : every * 1200, changed: now, speed });
+  }
+}
+
+const speedText = b => { const v = tracks.get(b.id)?.speed; return v == null ? '' : v < 3 ? 'parado' : `cerca de ${v} km/h`; };
+
+let lastFrame = 0, dirty = true;
+function frame(now) {
   requestAnimationFrame(frame);
+  if (now - lastFrame < 60) return; // 16 imagens por segundo chegam para este ritmo e poupam bateria
+  lastFrame = now;
+  if (!dirty && ![...tracks.values()].some(t => now - t.start < t.ms + 200)) return;
+  dirty = false;
+  map.getSource('buses').setData(fc(visibleBuses().flatMap(b => {
+    const t = tracks.get(b.id);
+    if (!t) return [];
+    const r = route(b.route), { pos, bearing } = place(t, now);
+    return [point(pos[0], pos[1], { id: b.id, name: r.name, color: color(r.color), text: color(r.text), bearing, on: view.type === 'bus' && view.id === b.id })];
+  })));
 }
 
 function drawRoute() {
@@ -98,9 +154,8 @@ function setupLayers() {
   map.addLayer({ id: 'stops', type: 'circle', source: 'stops', minzoom: 14, paint: stopPaint });
   map.addLayer({ id: 'route-stops', type: 'circle', source: 'route-stops', paint: { ...stopPaint, 'circle-radius': ['case', ['get', 'on'], 11, 5], 'circle-color': ['case', ['get', 'on'], dark ? '#7bb8f0' : '#0f5fa8', paper] } });
   map.addLayer({ id: 'stop-names', type: 'symbol', source: 'stops', minzoom: 15.5, layout: { 'text-field': ['get', 'name'], 'text-font': ['Noto Sans Regular'], 'text-size': 12, 'text-anchor': 'top', 'text-offset': [0, .8] }, paint: { 'text-color': ink, 'text-halo-color': paper, 'text-halo-width': 1.5 } });
-  map.addLayer({ id: 'bus-arrow', type: 'symbol', source: 'buses', layout: { 'icon-image': 'bus-direction', 'icon-rotate': ['get', 'bearing'], 'icon-rotation-alignment': 'map', 'icon-offset': [0, -18], 'icon-allow-overlap': true, 'icon-ignore-placement': true }, paint: { 'icon-color': ['get', 'color'] } });
   map.addLayer({ id: 'buses', type: 'circle', source: 'buses', paint: { 'circle-radius': ['case', ['get', 'on'], 17, 13], 'circle-color': ['get', 'color'], 'circle-stroke-color': ['case', ['get', 'on'], ink, '#ffffff'], 'circle-stroke-width': ['case', ['get', 'on'], 3, 1.5] } });
-  map.addLayer({ id: 'bus-names', type: 'symbol', source: 'buses', layout: { 'text-field': ['get', 'name'], 'text-font': ['Noto Sans Bold'], 'text-size': 11, 'text-allow-overlap': true, 'text-ignore-placement': true }, paint: { 'text-color': ['get', 'text'] } });
+  map.addLayer({ id: 'bus-names', type: 'symbol', source: 'buses', layout: { 'icon-image': 'bus-direction', 'icon-rotate': ['get', 'bearing'], 'icon-rotation-alignment': 'map', 'icon-offset': [0, -18], 'icon-allow-overlap': true, 'icon-ignore-placement': true, 'text-field': ['get', 'name'], 'text-font': ['Noto Sans Bold'], 'text-size': 11, 'text-allow-overlap': true, 'text-ignore-placement': true }, paint: { 'icon-color': ['get', 'color'], 'text-color': ['get', 'text'] } });
 
   const hits = ['buses', 'route-stops', 'stops'];
   map.on('click', e => {
@@ -117,9 +172,9 @@ const fly = (lon, lat, zoom) => map.easeTo({ center: [lon, lat], zoom: Math.max(
 // ---------- Painel ----------
 function go(next, move = true) {
   view = next; viewToken++;
-  if (view.type === 'bus') view.route = buses.find(b => b.id === view.id)?.route;
+  if (view.type === 'bus') { const b = buses.find(x => x.id === view.id); view.route = b?.route; view.fleet = b?.fleet; }
   const ps = drawRoute();
-  drawBuses(); render();
+  dirty = true; render();
   content.scrollTop = 0;
   if (!move) return;
   if (view.type === 'stop') { const s = net.stops[view.id]; fly(s.lon, s.lat, 16); }
@@ -158,7 +213,7 @@ function renderSearch(q) {
     || '<p class="soft">Nada encontrado. Experimenta o número da linha, o nome da paragem ou o código dela.</p>';
 }
 
-const busRow = b => `<button class="row" data-go="bus" data-id="${esc(b.id)}"><span class="grow">${esc(patternOf(b)?.head ?? 'Destino desconhecido')}<br><span class="soft">Autocarro ${esc(b.id)}</span></span><span class="soft">${b.speed} km/h</span></button>`;
+const busRow = b => `<button class="row" data-go="bus" data-id="${esc(b.id)}"><span class="grow">${esc(patternOf(b)?.head ?? 'Destino desconhecido')}<br><span class="soft">${b.fleet ? `Autocarro ${esc(b.fleet)}` : 'Autocarro'}</span></span><span class="soft">${speedText(b)}</span></button>`;
 
 function renderLine() {
   const r = route(view.id), list = buses.filter(b => b.route === view.id).sort((a, b) => a.dir - b.dir);
@@ -168,9 +223,10 @@ function renderLine() {
 function renderBus() {
   const b = buses.find(x => x.id === view.id);
   if (!b) { content.innerHTML = `${back}<p>Este autocarro deixou de enviar a localização.</p>`; return; }
-  const r = route(b.route), age = Math.max(0, Math.round((Date.now() + clockSkew - b.at) / 1000));
+  const r = route(b.route), age = b.at ? Math.max(0, Math.round((Date.now() + clockSkew - b.at) / 1000)) : null;
+  const facts = [b.fleet && `Autocarro ${b.fleet}`, speedText(b), age != null && `posição de há ${age < 90 ? `${age} s` : `${Math.round(age / 60)} min`}`].filter(Boolean);
   content.innerHTML = `${back}<div class="top">${badge(r)}<h2>${esc(patternOf(b)?.head ?? r.long)}</h2></div>
-    <p class="soft">Autocarro ${esc(b.id)} · ${b.speed} km/h · posição de há ${age < 90 ? `${age} s` : `${Math.round(age / 60)} min`}</p>
+    <p class="soft">${esc(facts.join(' · '))}</p>
     <h3>Próximas paragens (aproximado)</h3>${nextStops(b).map(stopRow).join('') || '<p class="soft">Percurso indisponível.</p>'}
     <button class="link" data-go="line" data-id="${esc(b.route)}">Ver toda a linha ${esc(r.name)}</button>`;
 }
@@ -230,7 +286,11 @@ async function refresh() {
     if (!r.ok) throw new Error(r.status);
     const d = await r.json();
     buses = d.vehicles; clockSkew = d.now - Date.now(); lastOk = Date.now();
-    drawBuses();
+    if (view.type === 'bus' && !buses.some(b => b.id === view.id)) { // no fim da viagem o mesmo autocarro muda de identificador
+      const same = view.fleet && buses.find(b => b.fleet === view.fleet);
+      if (same) { view.id = same.id; view.route = same.route; drawRoute(); }
+    }
+    track(d.every); dirty = true;
     if (!$('#search').value.trim() && !content.contains(document.activeElement)) render();
     else if (view.type === 'stop' && !$('#search').value.trim()) renderStop();
   } catch (e) { console.warn('Falha ao atualizar', e); }
@@ -239,9 +299,9 @@ async function refresh() {
 
 async function loop() {
   if (!document.hidden) await refresh();
-  setTimeout(loop, 12_000);
+  setTimeout(loop, 5_000);
 }
-document.addEventListener('visibilitychange', () => { if (!document.hidden && net && Date.now() - lastOk > 12_000) refresh(); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden && net && Date.now() - lastOk > 5_000) refresh(); });
 
 try {
   const [data] = await Promise.all([
@@ -249,7 +309,7 @@ try {
     new Promise(ok => (map.isStyleLoaded() ? ok() : map.once('style.load', ok))),
   ]);
   net = data;
-  setupLayers(); render(); loop();
+  setupLayers(); render(); loop(); requestAnimationFrame(frame);
 } catch (e) {
   console.error(e);
   $('#status').className = 'error'; $('#status').textContent = 'Erro ao iniciar';

@@ -17,7 +17,8 @@ Volta a correr `npm run data` quando a STCP mudar linhas ou paragens.
 
 | Fonte | Uso |
 |---|---|
-| FIWARE do Porto Digital | Posição, velocidade e direção dos autocarros |
+| `stcp.pt/api/network/vehicles` | Posição dos autocarros, a cada 10 segundos (API não documentada, pode mudar) |
+| FIWARE do Porto Digital | Número de frota, e posições de reserva (uma vez por minuto) |
 | `stcp.pt/api/stops/{id}/realtime` | Chegadas por paragem (API não documentada, pode mudar) |
 | GTFS da STCP, Dados Abertos do Porto (CC0) | Paragens, linhas e percursos |
 | OpenFreeMap / OpenStreetMap | Mapa de base |
@@ -25,7 +26,7 @@ Volta a correr `npm run data` quando a STCP mudar linhas ou paragens.
 ## Estrutura
 
 - `scripts/build-data.js`: converte o GTFS em `public/data.json`.
-- `server.js`: serve a app e consulta as APIs, com cache de 9 a 12 segundos.
+- `server.js`: serve a app e consulta as APIs, com cache de 4 a 20 segundos.
 - `public/`: interface, com MapLibre carregado do unpkg.
 
 Por omissão, o servidor só aceita ligações deste computador. `HOST` e `PORT` alteram isso.

@@ -32,17 +32,51 @@ function cached(key, ttl, load) {
   return value;
 }
 
-async function vehicles() {
+// Durante a troca de dados as fontes devolvem por instantes listas incompletas: mantém-se a anterior.
+const lastFull = new Map();
+function keepFull(source, list) {
+  const prev = lastFull.get(source);
+  if (prev && list.length < prev.list.length * 0.8 && Date.now() - prev.at < 45_000) return prev.list;
+  lastFull.set(source, { list, at: Date.now() });
+  return list;
+}
+
+// Porto Digital: posições novas uma vez por minuto, com número de frota e hora da leitura.
+async function fromFiware() {
   const list = await getJson(FIWARE);
-  return list.flatMap(v => {
+  return keepFull('fiware', list.flatMap(v => {
     const c = v.location?.value?.coordinates;
     const at = Date.parse(v.observationDateTime?.value);
     if (!c || !at || Date.now() - at > 10 * 60_000) return []; // ignora GPS parado há mais de 10 min
     const note = k => v.annotations?.value?.find(a => a.startsWith(`stcp:${k}:`))?.slice(k.length + 6);
-    const trip = note('nr_viagem') ?? '';
-    return [{ id: v.fleetVehicleId?.value ?? v.id, route: note('route') ?? '', dir: +note('sentido') || 0, trip, pattern: trip.split('|')[0],
-      lon: c[0], lat: c[1], bearing: v.bearing?.value ?? v.heading?.value ?? 0, speed: Math.round(v.speed?.value ?? 0), at }];
-  });
+    const trip = note('nr_viagem') ?? '', fleet = String(v.fleetVehicleId?.value ?? '');
+    return [{ id: trip || fleet || v.id, fleet, route: note('route') ?? '', dir: +note('sentido') || 0, trip, pattern: trip.split('|')[0],
+      lon: c[0], lat: c[1], bearing: v.bearing?.value ?? v.heading?.value ?? 0, at }];
+  }));
+}
+
+// stcp.pt: posições novas a cada 10 segundos, identificadas pela viagem.
+async function fromStcp() {
+  const { vehicles: list } = await getJson('https://stcp.pt/api/network/vehicles');
+  if (!list?.length) throw new Error('stcp.pt sem veículos');
+  return keepFull('stcp', list.filter(v => v.latitude && v.longitude).map(v => {
+    const id = String(v.vehicle_id), trip = id.includes('|') ? id : '';
+    return { id, fleet: trip ? '' : id, route: String(v.route_id), dir: v.direction_id ?? 0, trip, pattern: trip.split('|')[0],
+      lon: v.longitude, lat: v.latitude, bearing: v.bearing ?? 0 };
+  }));
+}
+
+async function vehicles() {
+  const fiware = cached('fiware', 20_000, fromFiware);
+  try {
+    const list = await fromStcp();
+    const fleet = new Map((await fiware.catch(() => [])).map(v => [v.trip, v.fleet]));
+    const unique = new Map(list.map(v => [v.id, { ...v, fleet: v.fleet || (fleet.get(v.trip) ?? '') }]));
+    return { every: 10, vehicles: [...unique.values()] };
+  } catch (e) {
+    console.error('stcp.pt falhou, a usar o Porto Digital:', e.message);
+    return { every: 60, vehicles: await fiware };
+  }
 }
 
 async function arrivals(id) {
@@ -73,7 +107,7 @@ createServer(async (req, res) => {
   const { pathname } = new URL(req.url, 'http://localhost');
   const json = (status, data) => send(req, res, status, 'application/json', JSON.stringify(data));
   try {
-    if (pathname === '/api/vehicles') return json(200, { now: Date.now(), vehicles: await cached('v', 9_000, vehicles) });
+    if (pathname === '/api/vehicles') return json(200, { now: Date.now(), ...await cached('v', 4_000, vehicles) });
     const stop = pathname.match(/^\/api\/stops\/([\w.-]{1,12})$/)?.[1];
     if (stop) return json(200, { arrivals: await cached(`s:${stop}`, 12_000, () => arrivals(stop)) });
     const file = pathname === '/' ? '/index.html' : pathname;

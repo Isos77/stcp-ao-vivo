@@ -7,7 +7,7 @@ services:
       APP_PORT: 5178
 
   server:
-    image: ghcr.io/isos77/stcp-ao-vivo:0.3.0
+    image: ghcr.io/isos77/stcp-ao-vivo:0.4.0
     user: "1000:1000"
     init: true
     restart: on-failure

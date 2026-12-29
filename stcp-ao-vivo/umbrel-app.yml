@@ -4,7 +4,7 @@ name: STCP ao vivo
 tagline: Autocarros do Porto em tempo real
 icon: https://cdn.jsdelivr.net/gh/Isos77/stcp-ao-vivo@main/public/icon.svg
 category: Automation
-version: "0.3.0"
+version: "0.4.0"
 port: 5178
 description: >-
   Mapa dos autocarros da STCP em tempo real, com chegadas por paragem, percursos das linhas e paragens favoritas.
@@ -19,7 +19,7 @@ repo: https://github.com/Isos77/stcp-ao-vivo
 support: https://github.com/Isos77/stcp-ao-vivo/issues
 gallery: []
 releaseNotes: >-
-  Escolha de tema claro, escuro ou automático. O tema claro passa a ser o predefinido.
+  Os autocarros movem-se continuamente ao longo do percurso, com posições novas a cada 10 segundos em vez de uma vez por minuto.
 dependencies: []
 path: ""
 defaultUsername: ""
