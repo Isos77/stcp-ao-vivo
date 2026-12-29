@@ -13,7 +13,7 @@ const HOST = process.env.HOST || '127.0.0.1';
 const REFRESH_HOURS = +process.env.REFRESH_HOURS || 0; // 0 = só com "npm run data"
 const FIWARE = 'https://broker.fiware.urbanplatform.portodigital.pt/v2/entities?q=vehicleType==bus&limit=1000';
 const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml' };
-const FILES = new Set(['/index.html', '/app.js', '/style.css', '/data.json', '/data-unir.json', '/data-metro.json', '/data-cp.json', '/icon.svg']);
+const FILES = new Set(['/index.html', '/app.js', '/style.css', '/data.json', '/data-unir.json', '/data-metro.json', '/data-cp.json', '/data-ev.json', '/icon.svg']);
 
 async function getJson(url) {
   const r = await fetch(url, { signal: AbortSignal.timeout(12_000), headers: { accept: 'application/json' } });
@@ -173,6 +173,59 @@ async function cpDelays() {
   return { at, trips };
 }
 
+// ---------- Postos de carregamento (Mobi.E, Tesla e Continente) ----------
+// Estado de cada tomada: A livre, C ocupada, O avariada, P por abrir, U desconhecido; depois €/kWh, €/min e € por sessão.
+// O original tem 38 MB, por isso usa-se uma cópia compacta e só se recorre a ele quando a cópia falha ou está parada.
+const EV_COPY = 'https://raw.githubusercontent.com/awik-git/carregadores-portugal-dados/data-status/status.json';
+const EV_ORIGINAL = 'https://pgm.mobie.pt/integration/nap/evActualStatus';
+const EV_STATES = { available: 'A', charging: 'C', occupied: 'C', reserved: 'C', outOfOrder: 'O', inoperative: 'O', blocked: 'O', faulted: 'O', planned: 'P' };
+const EV_FEES = ['pricePerDeliveryUnit', 'pricePerChargingTime', 'flatRate'];
+
+async function evCopy() {
+  const { publishedAt, points } = await getJson(EV_COPY), at = Date.parse(publishedAt);
+  if (!(Date.now() - at < 45 * 60_000) || Object.keys(points ?? {}).length < 5000) throw new Error('cópia parada ou incompleta');
+  return { at, points };
+}
+
+async function evOriginal() {
+  const r = await fetch(EV_ORIGINAL, { signal: AbortSignal.timeout(90_000) });
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  const xml = await r.text(), points = {}, tag = /<(\/?)(?:\w+:)?(energyInfrastructureSiteStatus|refillPointStatus|reference|status|energyPricingPolicy|pricingPolicy|minimumDeliveryFee|additionalInformation)\b([^>]*)>([^<]*)/g;
+  let site = '', point = null, policy = '', fee = null, extra = false;
+  for (let m; (m = tag.exec(xml));) {
+    const [, end, name, attrs, value] = m;
+    if (end) {
+      if (name === 'energyPricingPolicy' && point && fee != null && !extra) { const k = EV_FEES.indexOf(policy) + 1; if (k) point[k] ??= fee; }
+      else if (name === 'refillPointStatus') point = null;
+      else if (name === 'energyInfrastructureSiteStatus') site = '';
+    } else if (name === 'refillPointStatus') point = ['U', null, null, null];
+    else if (name === 'reference') {
+      const id = attrs.match(/\bid="([^"]*)"/)?.[1];
+      if (point) points[`${site}|${id}`] ??= point; else site ||= id;
+    } else if (name === 'status' && point) point[0] = EV_STATES[value.trim()] ?? 'U';
+    else if (name === 'energyPricingPolicy') { policy = ''; fee = null; extra = false; }
+    else if (name === 'pricingPolicy') policy = value.trim();
+    else if (name === 'minimumDeliveryFee') fee = parseFloat(value);
+    else if (name === 'additionalInformation') extra = true; // estacionamento, não carregamento
+  }
+  const at = Date.parse(xml.slice(0, 5000).match(/<publicationTime>([^<]+)/)?.[1]);
+  if (Object.keys(points).length < 5000) throw new Error('estado incompleto');
+  return { at, points };
+}
+
+const evStatus = () => evCopy().catch(e => { console.error('Cópia do estado dos postos falhou, a usar o original:', e.message); return evOriginal(); });
+const evSites = () => cached('ev-sites', 10 * 60_000, async () => new Map(JSON.parse(await readFile(dataFile('/data-ev.json'))).sites.map(s => [s.id, s])));
+const evLive = () => cached('ev', 2 * 60_000, evStatus);
+async function evStates() {
+  const [{ at, points }, sites] = await Promise.all([evLive(), evSites()]), states = {};
+  for (const [id, s] of sites) states[id] = s.points.map(p => points[p[0]]?.[0] ?? 'U').join('');
+  return { at, states };
+}
+async function evSite(id) {
+  const [{ at, points }, sites] = await Promise.all([evLive(), evSites()]), s = sites.get(id);
+  return s && { at, points: s.points.map(p => points[p[0]]?.slice(0, 4) ?? ['U', null, null, null]) };
+}
+
 // Com REFRESH_HOURS, a rede é atualizada em segundo plano; até lá (ou se falhar) serve-se a que já existe.
 const freshDir = join(tmpdir(), 'stcp-ao-vivo');
 const dataFile = file => (REFRESH_HOURS && existsSync(join(freshDir, file)) ? join(freshDir, file) : new URL(`./public${file}`, import.meta.url));
@@ -182,6 +235,7 @@ function refreshData() {
     if (err) console.error('Falha ao atualizar a rede:', stderr.trim() || err.message);
     if (stdout) console.log(stdout.trim());
     cache.delete('unir-net');
+    cache.delete('ev-sites');
   });
 }
 if (REFRESH_HOURS) { refreshData(); setInterval(refreshData, REFRESH_HOURS * 3_600_000); }
@@ -202,6 +256,9 @@ createServer(async (req, res) => {
     if (pathname === '/api/unir/vehicles') return json(200, { now: Date.now(), ...await cached('unir', 9_000, unirVehicles) });
     const unir = pathname.match(/^\/api\/unir\/stops\/([\w.%:-]{1,60})$/)?.[1];
     if (unir) return json(200, { arrivals: await unirStop(decodeURIComponent(unir)) });
+    if (pathname === '/api/ev') return json(200, { now: Date.now(), ...await evStates() });
+    const ev = pathname.match(/^\/api\/ev\/([\w.%-]{1,80})$/)?.[1];
+    if (ev) { const s = await evSite(decodeURIComponent(ev)); return s ? json(200, { now: Date.now(), ...s }) : json(404, { error: 'Não encontrado' }); }
     if (pathname === '/api/cp/delays') return json(200, await cached('cp', 25_000, cpDelays));
     if (pathname === '/api/metro/status') return json(200, { lines: await cached('metro', 3 * 60_000, metroStatus) });
     const file = pathname === '/' ? '/index.html' : pathname;

@@ -4,10 +4,10 @@ name: STCP ao vivo
 tagline: Autocarros, metro e comboios do Porto
 icon: https://cdn.jsdelivr.net/gh/Isos77/stcp-ao-vivo@main/public/icon.svg
 category: Automation
-version: "0.5.0"
+version: "0.6.0"
 port: 5178
 description: >-
-  Mapa dos autocarros da STCP e da UNIR em tempo real, com chegadas por paragem, percursos das linhas e paragens favoritas. Inclui o Metro do Porto e os comboios da CP que servem o Porto, com posições estimadas pelo horário.
+  Mapa dos autocarros da STCP e da UNIR em tempo real, com chegadas por paragem, percursos das linhas e paragens favoritas. Inclui o Metro do Porto e os comboios da CP que servem o Porto, com posições estimadas pelo horário, e os postos de carregamento de veículos elétricos (Mobi.E, Tesla e Continente).
 
 
   Projeto não oficial, sem ligação aos operadores. Usa dados abertos e informação pública da STCP, do Porto Digital, da UNIR, do Metro do Porto e da CP.
@@ -19,7 +19,7 @@ repo: https://github.com/Isos77/stcp-ao-vivo
 support: https://github.com/Isos77/stcp-ao-vivo/issues
 gallery: []
 releaseNotes: >-
-  Novos operadores: autocarros da UNIR em tempo real, Metro do Porto e comboios da CP. No Metro e na CP as posições são estimadas pelo horário; na CP contam também os atrasos comunicados, quando a fonte os disponibiliza.
+  Postos de carregamento da Mobi.E, da Tesla e do Continente em todo o país, com tomadas livres, potências e tarifas. A opção "Nenhum" esconde os transportes e mostra só os postos.
 dependencies: []
 path: ""
 defaultUsername: ""

@@ -1,4 +1,4 @@
-// Descarrega os horários da STCP, da UNIR, do Metro do Porto e da CP e gera um ficheiro data*.json por operador em public/ (ou na pasta indicada).
+// Descarrega os horários da STCP, da UNIR, do Metro do Porto e da CP, e a lista de postos de carregamento, e gera um ficheiro data*.json por operador em public/ (ou na pasta indicada).
 import { renameSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
@@ -8,6 +8,8 @@ const CKAN = 'https://opendata.porto.digital/api/3/action/package_show?id=horari
 // O primeiro acrescenta traçados e acentos ao ficheiro oficial da CP; o segundo é o oficial, de reserva
 const CP_FILES = ['https://github.com/joaodcp/cp-gtfs-enhanced/releases/latest/download/cp_gtfs_international.zip', 'https://publico.cp.pt/gtfs/gtfs.zip'];
 const METRO_PAGE = 'https://www.metrodoporto.pt/pages/337';
+// Cópia compacta (0,7 MB) da lista que a Mobi.E publica no Ponto de Acesso Nacional; o original tem cerca de 180 MB
+const CHARGERS = 'https://raw.githubusercontent.com/awik-git/carregadores-portugal-dados/data-chargers/chargers.json';
 const HUB_PLANS = 'https://go.tmlmobilidade.pt/hub/api/v1/53JAZ/plans';
 
 async function get(url) {
@@ -287,15 +289,41 @@ async function buildCp() {
 }
 
 const dir = process.argv[2] ?? fileURLToPath(new URL('../public', import.meta.url));
+// Postos de carregamento de todo o país. Os do mesmo operador a menos de 40 m juntam-se num só local.
+const PLUGS = { T2: 'Tipo 2', CCS: 'CCS', CHA: 'CHAdeMO', SCH: 'Doméstica', IND: 'Industrial', OTH: 'Outra' };
+async function buildChargers() {
+  const { sites, publishedAt } = await (await get(CHARGERS)).json();
+  if (!(sites?.length > 5000)) throw new Error(`lista incompleta (${sites?.length} postos)`);
+  const clean = s => String(s ?? '').replace(/\s+/g, ' ').trim(), cells = new Map(), out = [];
+  for (const s of sites) {
+    if (!(s.lat > 30 && s.lat < 43 && s.lon > -32 && s.lon < -6)) continue;
+    const net = s.id.startsWith('TSL-') ? 'tesla' : s.id.startsWith('CNT-') ? 'continente' : 'mobie';
+    const op = net === 'tesla' ? 'Tesla' : net === 'continente' ? 'Continente' : clean(s.op).replace(/[\s,]+(Unipessoal[\s,]*)?(S\.?A\.?|L(imita)?da\.?)$/i, '') || 'Operador não indicado';
+    const points = s.pts.map(p => [`${s.id}|${p.id}`, Math.max(0, ...p.c.map(c => c.p)), [...new Set(p.c.map(c => PLUGS[c.t] ?? PLUGS.OTH))].join(' / ')]);
+    const cx = Math.floor(s.lon * 1000), cy = Math.floor(s.lat * 1000);
+    let place;
+    for (let x = cx - 1; x <= cx + 1; x++) for (let y = cy - 1; y <= cy + 1; y++) for (const p of cells.get(`${x}:${y}`) ?? [])
+      if (!place && p.op === op && Math.hypot((p.lon - s.lon) * 84_000, (p.lat - s.lat) * 111_000) < 40) place = p;
+    if (place) { place.points.push(...points); continue; }
+    const addr = clean(s.addr), city = clean(s.city), code = /^[A-Z0-9]*\d{4,}[A-Z0-9]*$|^[A-Z]{2,5}-\d+$/.test(clean(s.name)) || !s.name;
+    const name = net === 'tesla' ? `Supercharger ${clean(s.name).replace(/, Portugal/, '')}` : net === 'continente' ? `Continente${city ? ` ${city}` : ''}` : code ? addr || clean(s.name) : clean(s.name).replace(/\s+#?\d{1,2}$/, '');
+    place = { id: s.id, net, op, name, addr: addr === name ? '' : addr, city, lon: +s.lon.toFixed(6), lat: +s.lat.toFixed(6), points };
+    push(cells, `${cx}:${cy}`, place);
+    out.push(place);
+  }
+  return { at: publishedAt, sites: out };
+}
+
 async function save(file, label, build) {
   try {
     const net = await build(), json = JSON.stringify(net), out = join(dir, file);
     writeFileSync(`${out}.tmp`, json);
     renameSync(`${out}.tmp`, out); // troca atómica: o servidor nunca lê um ficheiro a meio
-    console.log(`${label}: ${Object.keys(net.routes).length} linhas, ${Object.keys(net.stops).length} paragens, ${Object.keys(net.patterns).length} percursos, ${(json.length / 1e6).toFixed(1)} MB`);
+    console.log(net.sites ? `${label}: ${net.sites.length} locais, ${(json.length / 1e6).toFixed(1)} MB` : `${label}: ${Object.keys(net.routes).length} linhas, ${Object.keys(net.stops).length} paragens, ${Object.keys(net.patterns).length} percursos, ${(json.length / 1e6).toFixed(1)} MB`);
   } catch (e) { console.error(`${label} falhou: ${e.message}`); process.exitCode = 1; }
 }
 await save('data.json', 'STCP', buildStcp);
 await save('data-unir.json', 'UNIR', buildUnir);
 await save('data-metro.json', 'Metro', buildMetro);
 await save('data-cp.json', 'CP', buildCp);
+await save('data-ev.json', 'Carregamento', buildChargers);

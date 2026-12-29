@@ -4,6 +4,8 @@ Mapa dos autocarros da STCP e da UNIR em tempo real, com chegadas por paragem, e
 
 Na UNIR, nem todos os autocarros enviam sempre a localização, sobretudo em Gaia e Espinho. A CP não publica posições: são estimadas pelo horário e pelos atrasos comunicados, quando os há, e só para comboios que servem a zona do Porto. O Metro não publica tempo real: posições e partidas são calculadas pelo horário oficial, e desaparecem quando este caduca.
 
+Mostra também os postos de carregamento de veículos elétricos de todo o país (Mobi.E, Tesla e Continente), com as tomadas livres e as tarifas publicadas pelos operadores.
+
 ## Usar
 
 Requer Node 20 ou superior. Não há dependências para instalar.
@@ -27,11 +29,13 @@ Volta a correr `npm run data` quando a STCP mudar linhas ou paragens.
 | Site do Metro do Porto | Horários (GTFS) e estado das linhas, lido da página inicial |
 | GTFS da CP, com traçados de [cp-gtfs-enhanced](https://github.com/joaodcp/cp-gtfs-enhanced) (OpenStreetMap) | Linhas, estações e horários dos comboios |
 | `rt.gtfs.baguette.pirnet.si` | Atrasos da CP (feed comunitário, não oficial) |
+| [carregadores-portugal-dados](https://github.com/awik-git/carregadores-portugal-dados) | Postos de carregamento: cópia compacta dos dados da Mobi.E no Ponto de Acesso Nacional |
+| `pgm.mobie.pt/integration/nap/evActualStatus` | Estado das tomadas, só quando a cópia falha (38 MB) |
 | OpenFreeMap / OpenStreetMap | Mapa de base |
 
 ## Estrutura
 
-- `scripts/build-data.js`: converte os horários em `public/data.json`, `data-unir.json`, `data-metro.json` e `data-cp.json`.
+- `scripts/build-data.js`: converte os horários em `public/data.json`, `data-unir.json`, `data-metro.json`, `data-cp.json` e `data-ev.json`.
 - `server.js`: serve a app e consulta as APIs, com cache de 4 a 20 segundos nos dados ao vivo.
 - `public/`: interface, com MapLibre carregado do unpkg.
 

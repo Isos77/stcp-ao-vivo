@@ -21,7 +21,7 @@
       <h1>STCP ao vivo</h1>
       <p id="status" role="status">A ligar…</p>
     </header>
-    <input id="search" type="search" placeholder="Procurar linha ou paragem" aria-label="Procurar linha ou paragem" autocomplete="off">
+    <input id="search" type="search" placeholder="Procurar linha, paragem ou posto" aria-label="Procurar linha, paragem ou posto de carregamento" autocomplete="off">
     <fieldset id="ops">
       <legend>Operador</legend>
       <label><input type="radio" name="op" value="stcp">STCP</label>
@@ -29,6 +29,13 @@
       <label><input type="radio" name="op" value="metro">Metro</label>
       <label><input type="radio" name="op" value="cp">CP</label>
       <label><input type="radio" name="op" value="all">Todos</label>
+      <label title="Esconder os transportes e ver só os postos de carregamento"><input type="radio" name="op" value="none">Nenhum</label>
+    </fieldset>
+    <fieldset id="ev">
+      <legend>Carregar</legend>
+      <label><input type="checkbox" value="mobie">Mobi.E</label>
+      <label><input type="checkbox" value="tesla">Tesla</label>
+      <label><input type="checkbox" value="continente">Continente</label>
     </fieldset>
     <div id="content"></div>
     <label id="theme">Tema
