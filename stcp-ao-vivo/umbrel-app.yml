@@ -1,0 +1,25 @@
+manifestVersion: 1
+id: stcp-ao-vivo
+name: STCP ao vivo
+tagline: Autocarros do Porto em tempo real
+icon: https://cdn.jsdelivr.net/gh/Isos77/stcp-ao-vivo@main/public/icon.svg
+category: Automation
+version: "0.2.0"
+port: 5178
+description: >-
+  Mapa dos autocarros da STCP em tempo real, com chegadas por paragem, percursos das linhas e paragens favoritas.
+
+
+  Projeto não oficial, sem ligação à STCP. Usa dados abertos do Porto Digital e a informação pública do stcp.pt.
+developer: Isos77
+website: https://github.com/Isos77/stcp-ao-vivo
+submitter: Isos77
+submission: https://github.com/Isos77/stcp-ao-vivo
+repo: https://github.com/Isos77/stcp-ao-vivo
+support: https://github.com/Isos77/stcp-ao-vivo/issues
+gallery: []
+releaseNotes: ""
+dependencies: []
+path: ""
+defaultUsername: ""
+defaultPassword: ""

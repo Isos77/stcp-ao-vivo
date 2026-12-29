@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="pt">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>STCP ao vivo</title>
+  <link rel="icon" href="/icon.svg">
+  <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5.24.2/dist/maplibre-gl.css">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div id="map"></div>
+  <main id="panel">
+    <header>
+      <h1>STCP ao vivo</h1>
+      <p id="status" role="status">A ligar…</p>
+    </header>
+    <input id="search" type="search" placeholder="Procurar linha ou paragem" aria-label="Procurar linha ou paragem" autocomplete="off">
+    <div id="content"></div>
+  </main>
+  <script src="https://unpkg.com/maplibre-gl@5.24.2/dist/maplibre-gl.js"></script>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
