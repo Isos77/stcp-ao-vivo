@@ -5,7 +5,14 @@ const fc = features => ({ type: 'FeatureCollection', features });
 const point = (lon, lat, properties) => ({ type: 'Feature', geometry: { type: 'Point', coordinates: [lon, lat] }, properties });
 const color = c => (/^#[0-9a-f]{6}$/i.test(c) ? c : '#187EC2');
 
-const dark = matchMedia('(prefers-color-scheme: dark)').matches;
+const dark = document.documentElement.dataset.theme === 'dark';
+// O mapa de base muda com o tema, por isso recarrega-se a página
+$('#theme select').value = window.theme;
+$('#theme select').addEventListener('change', e => {
+  try { localStorage.setItem('theme', e.target.value); } catch {}
+  location.reload();
+});
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => { if (window.theme === 'auto') location.reload(); });
 const mobile = matchMedia('(max-width: 640px)');
 const still = matchMedia('(prefers-reduced-motion: reduce)');
 const content = $('#content');

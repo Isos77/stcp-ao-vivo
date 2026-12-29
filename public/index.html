@@ -4,6 +4,12 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>STCP ao vivo</title>
+  <script>
+    // Antes do CSS, para a página não piscar com o tema errado
+    try { window.theme = localStorage.getItem('theme'); } catch {}
+    if (!['light', 'dark', 'auto'].includes(window.theme)) window.theme = 'light';
+    document.documentElement.dataset.theme = window.theme === 'auto' ? (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light') : window.theme;
+  </script>
   <link rel="icon" href="/icon.svg">
   <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5.24.2/dist/maplibre-gl.css">
   <link rel="stylesheet" href="/style.css">
@@ -17,6 +23,13 @@
     </header>
     <input id="search" type="search" placeholder="Procurar linha ou paragem" aria-label="Procurar linha ou paragem" autocomplete="off">
     <div id="content"></div>
+    <label id="theme">Tema
+      <select>
+        <option value="light">Claro</option>
+        <option value="dark">Escuro</option>
+        <option value="auto">Automático</option>
+      </select>
+    </label>
   </main>
   <script src="https://unpkg.com/maplibre-gl@5.24.2/dist/maplibre-gl.js"></script>
   <script type="module" src="/app.js"></script>
