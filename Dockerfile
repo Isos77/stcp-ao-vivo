@@ -9,7 +9,7 @@ WORKDIR /app
 COPY package.json server.js ./
 COPY scripts scripts
 COPY public public
-COPY --from=data /app/public/data.json public/data.json
+COPY --from=data /app/public/ public/
 ENV HOST=0.0.0.0 PORT=5178 REFRESH_HOURS=24
 USER node
 EXPOSE 5178

@@ -1,9 +1,14 @@
-// Descarrega o GTFS mais recente da STCP (CC0) e gera public/data.json (ou o ficheiro indicado como argumento).
+// Descarrega os horários da STCP, da UNIR, do Metro do Porto e da CP e gera um ficheiro data*.json por operador em public/ (ou na pasta indicada).
 import { renameSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
 import { inflateRawSync } from 'node:zlib';
 
 const CKAN = 'https://opendata.porto.digital/api/3/action/package_show?id=horarios-paragens-e-rotas-stcp';
+// O primeiro acrescenta traçados e acentos ao ficheiro oficial da CP; o segundo é o oficial, de reserva
+const CP_FILES = ['https://github.com/joaodcp/cp-gtfs-enhanced/releases/latest/download/cp_gtfs_international.zip', 'https://publico.cp.pt/gtfs/gtfs.zip'];
+const METRO_PAGE = 'https://www.metrodoporto.pt/pages/337';
+const HUB_PLANS = 'https://go.tmlmobilidade.pt/hub/api/v1/53JAZ/plans';
 
 async function get(url) {
   const r = await fetch(url, { signal: AbortSignal.timeout(120_000) });
@@ -81,47 +86,216 @@ function simplify(pts, tol) {
 
 const push = (map, k, v) => (map.get(k) ?? map.set(k, []).get(k)).push(v);
 
-console.log('A procurar o GTFS mais recente...');
-const pkg = await (await get(CKAN)).json();
-const latest = pkg.result.resources.filter(r => /zip|gtfs/i.test(r.format + r.url))
-  .sort((a, b) => b.created.localeCompare(a.created))[0];
-console.log(`A descarregar: ${latest.name}`);
-const files = unzip(Buffer.from(await (await get(latest.url)).arrayBuffer()));
-
-const routes = {};
-for (const r of rows(files['routes.txt']()))
-  routes[r.route_id] = { name: r.route_short_name, long: nice(r.route_long_name), color: '#' + (r.route_color || '187EC2'), text: '#' + (r.route_text_color || 'FFFFFF'), order: +r.route_sort_order || 0 };
-
-// O prefixo do trip_id ("200_0_1") identifica o padrão e também existe no feed ao vivo.
-const byPattern = new Map();
-for (const t of rows(files['trips.txt']())) push(byPattern, t.trip_id.split('|')[0], t);
-
-const tripStops = new Map();
-for (const s of rows(files['stop_times.txt']())) push(tripStops, s.trip_id, [+s.stop_sequence, s.stop_id]);
-
-const shapes = new Map();
-for (const s of rows(files['shapes.txt']())) push(shapes, s.shape_id, [+s.shape_pt_sequence, +s.shape_pt_lon, +s.shape_pt_lat]);
-
-const patterns = {}, usedStops = new Map();
-for (const [id, trips] of byPattern) {
+// Percursos: uma viagem representativa (a mais longa no traçado mais comum) por padrão
+function buildPatterns(files, keyOf, name) {
+  const groups = new Map();
+  for (const t of rows(files['trips.txt']())) push(groups, keyOf(t), t);
   const count = new Map();
-  for (const t of trips) count.set(t.shape_id, (count.get(t.shape_id) ?? 0) + 1);
-  const shapeId = [...count].sort((a, b) => b[1] - a[1])[0][0];
-  const trip = trips.filter(t => t.shape_id === shapeId)
-    .reduce((a, b) => ((tripStops.get(b.trip_id)?.length ?? 0) > (tripStops.get(a.trip_id)?.length ?? 0) ? b : a));
-  const stops = (tripStops.get(trip.trip_id) ?? []).sort((a, b) => a[0] - b[0]).map(s => s[1]);
-  const line = (shapes.get(shapeId) ?? []).sort((a, b) => a[0] - b[0]).map(p => [+p[1].toFixed(5), +p[2].toFixed(5)]);
-  patterns[id] = { route: trip.route_id, dir: +trip.direction_id, head: nice(trip.trip_headsign), trips: trips.length, stops, line: line.length > 2 ? simplify(line, 4) : line };
-  for (const s of stops) (usedStops.get(s) ?? usedStops.set(s, new Set()).get(s)).add(trip.route_id);
+  for (const s of rows(files['stop_times.txt']())) count.set(s.trip_id, (count.get(s.trip_id) ?? 0) + 1);
+  const chosen = new Map();
+  for (const [id, trips] of groups) {
+    const byShape = new Map();
+    for (const t of trips) byShape.set(t.shape_id, (byShape.get(t.shape_id) ?? 0) + 1);
+    const shape = [...byShape].sort((a, b) => b[1] - a[1])[0][0];
+    const trip = trips.filter(t => t.shape_id === shape).reduce((a, b) => ((count.get(b.trip_id) ?? 0) > (count.get(a.trip_id) ?? 0) ? b : a));
+    chosen.set(id, { trip, trips: trips.length });
+  }
+  const wanted = new Set([...chosen.values()].map(c => c.trip.trip_id)), tripStops = new Map();
+  for (const s of rows(files['stop_times.txt']())) if (wanted.has(s.trip_id)) push(tripStops, s.trip_id, [+s.stop_sequence, s.stop_id]);
+  const shapes = new Map();
+  for (const s of rows(files['shapes.txt']())) push(shapes, s.shape_id, [+s.shape_pt_sequence, +s.shape_pt_lon, +s.shape_pt_lat]);
+
+  const patterns = {}, usedStops = new Map();
+  for (const [id, { trip, trips }] of chosen) {
+    const calls = (tripStops.get(trip.trip_id) ?? []).sort((a, b) => a[0] - b[0]), stops = calls.map(c => c[1]);
+    const line = (shapes.get(trip.shape_id) ?? []).sort((a, b) => a[0] - b[0]).map(p => [+p[1].toFixed(5), +p[2].toFixed(5)]);
+    patterns[id] = { route: trip.route_id, dir: +trip.direction_id || 0, head: name(trip.trip_headsign), trips, stops, line: line.length > 2 ? simplify(line, 4) : line };
+    if (calls.some((c, k) => c[0] !== k + 1)) patterns[id].seq = calls.map(c => c[0]); // só quando a numeração não é 1, 2, 3...
+    for (const s of stops) (usedStops.get(s) ?? usedStops.set(s, new Set()).get(s)).add(trip.route_id);
+  }
+  const stops = {};
+  for (const s of rows(files['stops.txt']()))
+    if (usedStops.has(s.stop_id)) stops[s.stop_id] = { name: name(s.stop_name), lon: +(+s.stop_lon).toFixed(6), lat: +(+s.stop_lat).toFixed(6), routes: [...usedStops.get(s.stop_id)] };
+  return { patterns, stops };
 }
 
-const stops = {};
-for (const s of rows(files['stops.txt']()))
-  if (usedStops.has(s.stop_id)) stops[s.stop_id] = { name: nice(s.stop_name), lon: +(+s.stop_lon).toFixed(6), lat: +(+s.stop_lat).toFixed(6), routes: [...usedStops.get(s.stop_id)] };
+const download = async url => unzip(Buffer.from(await (await get(url)).arrayBuffer()));
 
-const info = [...rows(files['feed_info.txt']())][0] ?? {};
-const json = JSON.stringify({ feed: { name: latest.name, end: info.feed_end_date }, routes, stops, patterns });
-const out = process.argv[2] ?? fileURLToPath(new URL('../public/data.json', import.meta.url));
-writeFileSync(`${out}.tmp`, json);
-renameSync(`${out}.tmp`, out); // troca atómica: o servidor nunca lê um ficheiro a meio
-console.log(`${Object.keys(routes).length} linhas, ${Object.keys(stops).length} paragens, ${Object.keys(patterns).length} percursos, ${(json.length / 1e6).toFixed(1)} MB`);
+async function buildStcp() {
+  const pkg = await (await get(CKAN)).json();
+  const latest = pkg.result.resources.filter(r => /zip|gtfs/i.test(r.format + r.url)).sort((a, b) => b.created.localeCompare(a.created))[0];
+  const files = await download(latest.url), routes = {};
+  for (const r of rows(files['routes.txt']()))
+    routes[r.route_id] = { name: r.route_short_name, long: nice(r.route_long_name), color: '#' + (r.route_color || '187EC2'), text: '#' + (r.route_text_color || 'FFFFFF') };
+  // O prefixo do trip_id ("200_0_1") identifica o padrão e também existe no feed ao vivo
+  return { routes, ...buildPatterns(files, t => t.trip_id.split('|')[0], nice) };
+}
+
+// Texto escuro ou claro, conforme a cor da linha (o GTFS da UNIR põe sempre branco)
+const inkFor = hex => {
+  const [r, g, b] = [0, 2, 4].map(k => parseInt(hex.slice(k, k + 2), 16));
+  return r * 0.299 + g * 0.587 + b * 0.114 > 140 ? '#111111' : '#FFFFFF';
+};
+
+async function buildUnir() {
+  const today = +new Date().toLocaleDateString('sv', { timeZone: 'Europe/Lisbon' }).replaceAll('-', '');
+  const { data } = await (await get(HUB_PLANS)).json(), current = new Map();
+  // Por unidade territorial, o plano mais recente já em vigor (mesmo caducado, se ainda não houver outro)
+  for (const p of data.filter(p => p.active_from <= today).sort((a, b) => a.active_from - b.active_from || a.created_at - b.created_at)) current.set(p.agency_code, p);
+  const net = { routes: {}, stops: {}, patterns: {} };
+  for (const plan of current.values()) {
+    const files = await download(plan.operation_gtfs_normalized_url), clean = s => s.replace(/\s+/g, ' ').trim();
+    for (const r of rows(files['routes.txt']())) {
+      const c = /^[0-9a-f]{6}$/i.test(r.route_color) ? r.route_color : '4772FF';
+      net.routes[r.route_id] = { op: 'unir', name: r.route_short_name, long: clean(r.route_long_name), color: '#' + c, text: inkFor(c) };
+    }
+    const { patterns, stops } = buildPatterns(files, t => t.pattern_id || t.shape_id, clean);
+    Object.assign(net.patterns, patterns);
+    for (const [id, s] of Object.entries(stops)) net.stops[id] = { op: 'unir', ...s, routes: [...new Set([...(net.stops[id]?.routes ?? []), ...s.routes])] };
+  }
+  if (!Object.keys(net.patterns).length) throw new Error('sem planos em vigor');
+  return net;
+}
+
+const metres = (a, b) => Math.hypot((a[0] - b[0]) * 84_000, (a[1] - b[1]) * 111_000);
+
+// Distância de cada estação ao longo do traçado, sempre a avançar; null se o traçado não passar nas estações
+function stationsAlong(line, points) {
+  const out = [];
+  let from = 1, base = 0, min = 0;
+  for (const p of points) {
+    let best = null, acc = base;
+    for (let i = from; i < line.length; i++) {
+      const a = line[i - 1], b = line[i], dx = (b[0] - a[0]) * 84_000, dy = (b[1] - a[1]) * 111_000, len = Math.hypot(dx, dy);
+      const t = len ? Math.max(0, Math.min(1, ((p[0] - a[0]) * 84_000 * dx + (p[1] - a[1]) * 111_000 * dy) / len ** 2)) : 0;
+      const off = metres(p, [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]), s = acc + len * t;
+      if (s >= min && (!best || off < best.off - 1)) best = { off, s, i, acc };
+      acc += len;
+    }
+    if (!best || best.off > 150) return null;
+    out.push(Math.round(best.s)); from = best.i; base = best.acc; min = best.s;
+  }
+  return out;
+}
+
+// Corta o traçado entre a primeira e a última estação (o ficheiro partilha traçados entre linhas)
+function trim(line, sd) {
+  const [start, end] = [sd[0], sd.at(-1)], out = [];
+  for (let i = 1, acc = 0; i < line.length; i++) {
+    const a = line[i - 1], b = line[i], len = metres(a, b), at = s => [0, 1].map(k => +(a[k] + (b[k] - a[k]) * (s - acc) / len).toFixed(5));
+    if (len && start >= acc && start < acc + len) out.push(at(start));
+    if (acc + len > start && acc + len < end) out.push(b);
+    if (len && end > acc && end <= acc + len) { out.push(at(end)); break; }
+    acc += len;
+  }
+  return { line: out, sd: sd.map(s => s - start) };
+}
+
+// O Metro não publica tempo real: guarda-se o horário completo, para calcular partidas e posições no browser.
+async function buildMetro() {
+  const page = await (await get(METRO_PAGE)).text(), link = page.match(/href="([^"]+\.zip)"/i)?.[1];
+  if (!link) throw new Error('ficheiro de horários não encontrado na página');
+  const files = await download(new URL(link, METRO_PAGE)), id = s => `metro:${s}`, clean = s => s.replace(/`/g, "'").replace(/\s+/g, ' ').trim();
+  const seconds = t => { const [h, m, s] = t.split(':'); return h * 3600 + m * 60 + +s; };
+  const stops = {}, routes = {}, patterns = {}, calls = new Map(), shapes = new Map();
+  for (const s of rows(files['stops.txt']())) stops[id(s.stop_id)] = { op: 'metro', name: clean(s.stop_name), lon: +(+s.stop_lon).toFixed(6), lat: +(+s.stop_lat).toFixed(6), routes: [] };
+  for (const s of rows(files['stop_times.txt']())) push(calls, s.trip_id, [+s.stop_sequence, id(s.stop_id), seconds(s.departure_time || s.arrival_time)]);
+  for (const s of rows(files['shapes.txt']())) push(shapes, s.shape_id, [+s.shape_pt_sequence, +s.shape_pt_lon, +s.shape_pt_lat]);
+
+  const profiles = [], services = [], trips = [], keys = new Map(), index = (list, v) => { const k = JSON.stringify(v); let i = keys.get(k); if (i == null) { i = list.push(v) - 1; keys.set(k, i); } return i; };
+  for (const t of rows(files['trips.txt']())) {
+    const c = (calls.get(t.trip_id) ?? []).sort((a, b) => a[0] - b[0]);
+    if (c.length < 2) continue;
+    const seq = c.map(x => x[1]), route = id(t.route_id), key = `${route}:${t.direction_id}:${stops[seq[0]].name}>${stops[seq.at(-1)].name}:${seq.length}`;
+    if (!patterns[key]) {
+      const points = seq.map(s => [stops[s].lon, stops[s].lat]);
+      let line = (shapes.get(t.shape_id) ?? []).sort((a, b) => a[0] - b[0]).map(p => [+p[1].toFixed(5), +p[2].toFixed(5)]), sd = stationsAlong(line, points);
+      if (!sd) { line = points; sd = stationsAlong(line, points); }
+      ({ line, sd } = trim(line, sd));
+      patterns[key] = { route, dir: +t.direction_id || 0, head: clean(t.trip_headsign) || stops[seq.at(-1)].name, trips: 0, stops: seq, line, sd };
+      for (const s of seq) if (!stops[s].routes.includes(route)) stops[s].routes.push(route);
+    }
+    patterns[key].trips++;
+    trips.push([key, index(services, t.service_id), c[0][2], index(profiles, c.map(x => x[2] - c[0][2]))]);
+  }
+  for (const r of rows(files['routes.txt']())) {
+    const own = Object.values(patterns).filter(p => p.route === id(r.route_id)).sort((a, b) => b.trips - a.trips)[0];
+    if (own) routes[id(r.route_id)] = { op: 'metro', name: r.route_short_name, long: `${stops[own.stops[0]].name} - ${stops[own.stops.at(-1)].name}`, color: '#' + r.route_color, text: inkFor(r.route_color) };
+  }
+  for (const s of Object.keys(stops)) if (!stops[s].routes.length) delete stops[s];
+
+  return { routes, stops, patterns, timetable: { ...serviceDays(files, services, 400), profiles, trips } };
+}
+
+// Serviços de cada dia; um dia que não conste aqui não tem horário publicado
+function serviceDays(files, services, limit) {
+  const calendar = [...rows(files['calendar.txt']())], extra = new Map(), days = {};
+  for (const e of rows(files['calendar_dates.txt']())) push(extra, e.date, e);
+  const week = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'], end = [...calendar.map(c => c.end_date), ...extra.keys()].sort().at(-1);
+  for (let d = new Date(Date.now() - 2 * 86_400_000), n = 0; n < limit; n++, d = new Date(+d + 86_400_000)) {
+    const date = d.toISOString().slice(0, 10).replaceAll('-', '');
+    if (date > end) break;
+    const on = new Set(calendar.filter(c => c[week[d.getUTCDay()]] === '1' && c.start_date <= date && c.end_date >= date).map(c => c.service_id));
+    for (const e of extra.get(date) ?? []) e.exception_type === '1' ? on.add(e.service_id) : on.delete(e.service_id);
+    const list = services.flatMap((s, i) => (on.has(s) ? [i] : []));
+    if (list.length) days[date] = list;
+  }
+  return { end, days };
+}
+
+// Comboios que param na zona do Porto, com o percurso completo
+const nearPorto = s => s && +s.stop_lat > 40.95 && +s.stop_lat < 41.45 && +s.stop_lon < -8.2;
+const CP_URBAN = [['Braga', /braga|famalic/i], ['Guimarães', /guimar/i], ['Marco', /marco|penafiel|ca[íi]de|valongo|paredes|cete/i], ['Aveiro', /aveiro|ovar|espinho|granja/i], ['Leixões', /le[çc]a|leix/i]];
+const CP_TYPES = { AP: ['Alfa', 'Alfa Pendular', '#7A1F2B'], IC: ['IC', 'Intercidades', '#0B5CAD'], IR: ['IR', 'InterRegional', '#B35A00'], R: ['R', 'Regional', '#5B6770'] };
+async function buildCp() {
+  let files;
+  for (const url of CP_FILES) { try { files = await download(url); break; } catch (e) { console.error(`CP: ${e.message}`); } }
+  if (!files) throw new Error('horários indisponíveis');
+  const id = s => `cp:${s}`, clean = s => s.replace(/\s+/g, ' ').trim(), seconds = t => { const [h, m, s] = t.split(':'); return h * 3600 + m * 60 + +s; };
+  const all = new Map(), kind = new Map(), calls = new Map(), shapes = new Map();
+  for (const s of rows(files['stops.txt']())) all.set(s.stop_id, s);
+  for (const r of rows(files['routes.txt']())) kind.set(r.route_id, r.route_short_name);
+  for (const s of rows(files['stop_times.txt']())) push(calls, s.trip_id, [+s.stop_sequence, s.stop_id, seconds(s.departure_time || s.arrival_time), seconds(s.arrival_time || s.departure_time)]);
+  const trips = [...rows(files['trips.txt']())].filter(t => (calls.get(t.trip_id)?.length ?? 0) > 1 && calls.get(t.trip_id).some(c => nearPorto(all.get(c[1]))));
+  const wanted = new Set(trips.map(t => t.shape_id).filter(Boolean));
+  if (files['shapes.txt']) for (const s of rows(files['shapes.txt']())) if (wanted.has(s.shape_id)) push(shapes, s.shape_id, [+s.shape_pt_sequence, +s.shape_pt_lon, +s.shape_pt_lat]);
+  for (const [k, pts] of shapes) shapes.set(k, simplify(pts.sort((a, b) => a[0] - b[0]).map(p => [+p[1].toFixed(5), +p[2].toFixed(5)]), 12));
+
+  const stops = {}, routes = {}, patterns = {}, profiles = [], services = [], out = [], keys = new Map(), known = new Map();
+  const index = (list, v) => { const k = JSON.stringify(v); let i = keys.get(k); if (i == null) { i = list.push(v) - 1; keys.set(k, i); } return i; };
+  for (const t of trips) {
+    const c = calls.get(t.trip_id).sort((a, b) => a[0] - b[0]), seq = c.map(x => id(x[1])), first = all.get(c[0][1]).stop_name, last = all.get(c.at(-1)[1]).stop_name, type = kind.get(t.route_id);
+    const urban = type === 'U' && CP_URBAN.find(([, re]) => re.test(first) || re.test(last));
+    const [name, long, hue] = urban ? [urban[0], `Urbanos do Porto, linha de ${urban[0]}`, '#00843D'] : CP_TYPES[type] ?? [type || 'CP', type === 'U' ? 'Urbanos do Porto' : 'CP', '#00843D'];
+    const route = id(name), text = `${route}|${seq.join()}`;
+    routes[route] ??= { op: 'cp', name, short: type || 'CP', long, color: hue, text: '#FFFFFF' };
+    let key = known.get(text);
+    if (!key) {
+      known.set(text, key = `cp:${known.size}`);
+      for (const x of c) { const s = all.get(x[1]); stops[id(x[1])] ??= { op: 'cp', name: clean(s.stop_name), lon: +(+s.stop_lon).toFixed(6), lat: +(+s.stop_lat).toFixed(6), routes: [] }; }
+      const points = seq.map(s => [stops[s].lon, stops[s].lat]);
+      let line = shapes.get(t.shape_id) ?? points, sd = stationsAlong(line, points);
+      if (!sd) { line = points; sd = stationsAlong(line, points); }
+      patterns[key] = { route, dir: 0, head: clean(last), trips: 0, stops: seq, ...trim(line, sd) };
+    }
+    for (const s of seq) if (!stops[s].routes.includes(route)) stops[s].routes.push(route);
+    patterns[key].trips++;
+    out.push([key, index(services, t.service_id), c[0][2], index(profiles, c.map((x, i) => (i === c.length - 1 ? x[3] : x[2]) - c[0][2])), t.trip_id, t.trip_short_name]);
+  }
+  // Os horários da CP vão até um ano à frente; como se atualizam todos os dias, bastam 30
+  return { routes, stops, patterns, timetable: { ...serviceDays(files, services, 32), profiles, trips: out } };
+}
+
+const dir = process.argv[2] ?? fileURLToPath(new URL('../public', import.meta.url));
+async function save(file, label, build) {
+  try {
+    const net = await build(), json = JSON.stringify(net), out = join(dir, file);
+    writeFileSync(`${out}.tmp`, json);
+    renameSync(`${out}.tmp`, out); // troca atómica: o servidor nunca lê um ficheiro a meio
+    console.log(`${label}: ${Object.keys(net.routes).length} linhas, ${Object.keys(net.stops).length} paragens, ${Object.keys(net.patterns).length} percursos, ${(json.length / 1e6).toFixed(1)} MB`);
+  } catch (e) { console.error(`${label} falhou: ${e.message}`); process.exitCode = 1; }
+}
+await save('data.json', 'STCP', buildStcp);
+await save('data-unir.json', 'UNIR', buildUnir);
+await save('data-metro.json', 'Metro', buildMetro);
+await save('data-cp.json', 'CP', buildCp);

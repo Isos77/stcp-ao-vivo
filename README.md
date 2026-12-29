@@ -1,6 +1,8 @@
 # STCP ao vivo
 
-Mapa dos autocarros da STCP em tempo real, com chegadas por paragem. Projeto não oficial, sem ligação à STCP.
+Mapa dos autocarros da STCP e da UNIR em tempo real, com chegadas por paragem, e do Metro do Porto e dos comboios da CP pelo horário. Projeto não oficial, sem ligação aos operadores.
+
+Na UNIR, nem todos os autocarros enviam sempre a localização, sobretudo em Gaia e Espinho. A CP não publica posições: são estimadas pelo horário e pelos atrasos comunicados, quando os há, e só para comboios que servem a zona do Porto. O Metro não publica tempo real: posições e partidas são calculadas pelo horário oficial, e desaparecem quando este caduca.
 
 ## Usar
 
@@ -21,12 +23,16 @@ Volta a correr `npm run data` quando a STCP mudar linhas ou paragens.
 | FIWARE do Porto Digital | Número de frota, e posições de reserva (uma vez por minuto) |
 | `stcp.pt/api/stops/{id}/realtime` | Chegadas por paragem (API não documentada, pode mudar) |
 | GTFS da STCP, Dados Abertos do Porto (CC0) | Paragens, linhas e percursos |
+| GO Hub da TML (`go.tmlmobilidade.pt`, CC BY 4.0) | UNIR: posições, previsões de chegada, linhas, paragens e percursos (API não documentada, pode mudar) |
+| Site do Metro do Porto | Horários (GTFS) e estado das linhas, lido da página inicial |
+| GTFS da CP, com traçados de [cp-gtfs-enhanced](https://github.com/joaodcp/cp-gtfs-enhanced) (OpenStreetMap) | Linhas, estações e horários dos comboios |
+| `rt.gtfs.baguette.pirnet.si` | Atrasos da CP (feed comunitário, não oficial) |
 | OpenFreeMap / OpenStreetMap | Mapa de base |
 
 ## Estrutura
 
-- `scripts/build-data.js`: converte o GTFS em `public/data.json`.
-- `server.js`: serve a app e consulta as APIs, com cache de 4 a 20 segundos.
+- `scripts/build-data.js`: converte os horários em `public/data.json`, `data-unir.json`, `data-metro.json` e `data-cp.json`.
+- `server.js`: serve a app e consulta as APIs, com cache de 4 a 20 segundos nos dados ao vivo.
 - `public/`: interface, com MapLibre carregado do unpkg.
 
 Por omissão, o servidor só aceita ligações deste computador. `HOST` e `PORT` alteram isso.

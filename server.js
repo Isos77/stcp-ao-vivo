@@ -1,6 +1,7 @@
 // Serve a app e faz de intermediário para as APIs (o stcp.pt não permite pedidos diretos do browser).
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
+import { existsSync, mkdirSync } from 'node:fs';
 import { gzipSync } from 'node:zlib';
 import { extname, join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -12,7 +13,7 @@ const HOST = process.env.HOST || '127.0.0.1';
 const REFRESH_HOURS = +process.env.REFRESH_HOURS || 0; // 0 = só com "npm run data"
 const FIWARE = 'https://broker.fiware.urbanplatform.portodigital.pt/v2/entities?q=vehicleType==bus&limit=1000';
 const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml' };
-const FILES = new Set(['/index.html', '/app.js', '/style.css', '/data.json', '/icon.svg']);
+const FILES = new Set(['/index.html', '/app.js', '/style.css', '/data.json', '/data-unir.json', '/data-metro.json', '/data-cp.json', '/icon.svg']);
 
 async function getJson(url) {
   const r = await fetch(url, { signal: AbortSignal.timeout(12_000), headers: { accept: 'application/json' } });
@@ -85,14 +86,102 @@ async function arrivals(id) {
     min: a.arrival_minutes, delay: a.delay_minutes, trip: a.trip_id })).sort((a, b) => a.min - b.min);
 }
 
+// ---------- UNIR (GO Hub da TML) ----------
+const HUB = 'https://go.tmlmobilidade.pt/hub/api/v1/53JAZ';
+const bare = id => String(id ?? '').replace(/^(\[\w+\])+/, ''); // "[plano][operador]A-U:5001:0:1:1540" -> "A-U:5001:0:1:1540"
+
+async function unirVehicles() {
+  const { data } = await getJson(`${HUB}/vehicles/positions`);
+  return { every: 30, vehicles: data.filter(v => v.latitude && v.longitude && Date.now() - v.created_at < 10 * 60_000).map(v => {
+    const fleet = bare(v.vehicle_id);
+    return { id: `unir:${v.agency_id}:${fleet}`, fleet, route: bare(v.route_id), dir: +v.direction_id || 0, trip: bare(v.trip_id), pattern: bare(v.pattern_id),
+      lon: v.longitude, lat: v.latitude, bearing: v.bearing ?? 0, at: v.created_at };
+  }) };
+}
+
+// As previsões vêm todas juntas, por viagem e número de ordem; aqui arrumam-se por paragem.
+async function unirArrivals() {
+  const [{ data }, net] = await Promise.all([getJson(`${HUB}/eta`), cached('unir-net', 10 * 60_000, async () => JSON.parse(await readFile(dataFile('/data-unir.json'))))]);
+  const byStop = new Map();
+  for (const e of data) {
+    if (e.eta_at < Date.now() - 30_000) continue;
+    const trip = bare(e.trip_id), p = net.patterns[trip.replace(/^[^:]+:(.+):\d+$/, 'rt:$1')];
+    const stop = p?.stops[p.seq ? p.seq.indexOf(e.stop_sequence) : e.stop_sequence - 1], r = net.routes[p?.route];
+    if (!stop || !r) continue;
+    if (!byStop.has(stop)) byStop.set(stop, []);
+    byStop.get(stop).push({ route: r.name, color: r.color, text: r.text, head: p.head, at: e.eta_at, delay: null, trip });
+  }
+  return byStop;
+}
+
+async function unirStop(id) {
+  const list = (await cached('unir-eta', 15_000, unirArrivals)).get(id) ?? [];
+  return list.map(({ at, ...a }) => ({ ...a, min: Math.max(0, Math.floor((at - Date.now()) / 60_000)) })).sort((a, b) => a.min - b.min);
+}
+
+// ---------- Metro do Porto ----------
+// O estado das linhas só existe na página inicial do site: pares "percurso" / "Ok"
+const METRO_LINES = [['A', /matosinhos/i], ['B', /p[óo]voa/i], ['C', /ismai|maia/i], ['D', /vila d|ov[íi]dio/i], ['E', /aeroporto/i], ['F', /f[âa]nzeres/i]];
+async function metroStatus() {
+  const r = await fetch('https://www.metrodoporto.pt/', { signal: AbortSignal.timeout(15_000) });
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  const text = (await r.text()).replace(/<(script|style)[\s\S]*?<\/\1>/gi, '').replace(/<[^>]+>/g, '\n').replace(/&nbsp;/g, ' ').replace(/&#39;|&rsquo;/g, "'").replace(/&amp;/g, '&');
+  const parts = text.split('\n').map(l => l.trim()).filter(Boolean), at = parts.indexOf('Estado das Linhas'), lines = [];
+  for (let i = at + 1; at >= 0 && i < Math.min(parts.length - 1, at + 30) && lines.length < 6; i++) {
+    const line = parts[i].includes(' - ') && METRO_LINES.find(([id, re]) => re.test(parts[i]) && !lines.some(l => l.line === id));
+    if (line) { lines.push({ line: line[0], ok: /^ok\b/i.test(parts[i + 1]), text: parts[i + 1].slice(0, 200) }); i++; }
+  }
+  if (lines.length !== 6) throw new Error('estado das linhas não reconhecido');
+  return lines;
+}
+
+// ---------- CP ----------
+// Atrasos em GTFS-RT (feed comunitário, não oficial). Leitor mínimo de protobuf: campo -> lista de valores.
+const CP_DELAYS = 'https://rt.gtfs.baguette.pirnet.si/gtfs-rt/cp/trip_updates.pb';
+function proto(b) {
+  const out = {};
+  let p = 0;
+  const varint = () => { let r = 0n, s = 0n, c; do { if (p >= b.length) throw new Error('protobuf inválido'); c = b[p++]; r |= BigInt(c & 127) << s; s += 7n; } while (c & 128); return Number(BigInt.asIntN(64, r)); };
+  while (p < b.length) {
+    const tag = varint(), wire = tag & 7;
+    let v;
+    if (wire === 0) v = varint();
+    else if (wire === 2) { const n = varint(); v = b.subarray(p, p + n); p += n; }
+    else if (wire === 5) { v = b.readFloatLE(p); p += 4; }
+    else if (wire === 1) { v = b.readDoubleLE(p); p += 8; }
+    else throw new Error('protobuf inválido');
+    (out[tag >>> 3] ??= []).push(v);
+  }
+  return out;
+}
+
+async function cpDelays() {
+  const r = await fetch(CP_DELAYS, { signal: AbortSignal.timeout(12_000) });
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  const feed = proto(Buffer.from(await r.arrayBuffer())), at = proto(feed[1][0])[3]?.[0] * 1000, trips = {};
+  if (!(Date.now() - at < 10 * 60_000)) throw new Error('atrasos da CP desatualizados');
+  const delayOf = e => e && proto(e)[1]?.[0];
+  for (const e of feed[2] ?? []) {
+    const update = proto(e)[3];
+    if (!update) continue;
+    const u = proto(update[0]), t = proto(u[1][0]), stops = {};
+    for (const s of u[2] ?? []) { const x = proto(s), d = delayOf(x[3]?.[0]) ?? delayOf(x[2]?.[0]); if (d != null && x[4]) stops[`cp:${x[4][0]}`] = d; }
+    trips[t[1][0].toString()] = { date: t[3]?.[0].toString(), cancelled: t[4]?.[0] === 3, stops };
+  }
+  // Quando a CP falha, o feed continua a chegar, mas vazio
+  if (!Object.keys(trips).length) throw new Error('a CP não está a comunicar atrasos');
+  return { at, trips };
+}
+
 // Com REFRESH_HOURS, a rede é atualizada em segundo plano; até lá (ou se falhar) serve-se a que já existe.
-let freshData = null;
+const freshDir = join(tmpdir(), 'stcp-ao-vivo');
+const dataFile = file => (REFRESH_HOURS && existsSync(join(freshDir, file)) ? join(freshDir, file) : new URL(`./public${file}`, import.meta.url));
 function refreshData() {
-  const out = join(tmpdir(), 'stcp-data.json');
-  execFile(process.execPath, [fileURLToPath(new URL('./scripts/build-data.js', import.meta.url)), out], { timeout: 10 * 60_000 }, (err, stdout) => {
-    if (err) return console.error('Falha ao atualizar a rede:', err.message);
-    freshData = out;
-    console.log(stdout.trim().split('\n').pop());
+  mkdirSync(freshDir, { recursive: true });
+  execFile(process.execPath, [fileURLToPath(new URL('./scripts/build-data.js', import.meta.url)), freshDir], { timeout: 10 * 60_000 }, (err, stdout, stderr) => {
+    if (err) console.error('Falha ao atualizar a rede:', stderr.trim() || err.message);
+    if (stdout) console.log(stdout.trim());
+    cache.delete('unir-net');
   });
 }
 if (REFRESH_HOURS) { refreshData(); setInterval(refreshData, REFRESH_HOURS * 3_600_000); }
@@ -110,9 +199,14 @@ createServer(async (req, res) => {
     if (pathname === '/api/vehicles') return json(200, { now: Date.now(), ...await cached('v', 4_000, vehicles) });
     const stop = pathname.match(/^\/api\/stops\/([\w.-]{1,12})$/)?.[1];
     if (stop) return json(200, { arrivals: await cached(`s:${stop}`, 12_000, () => arrivals(stop)) });
+    if (pathname === '/api/unir/vehicles') return json(200, { now: Date.now(), ...await cached('unir', 9_000, unirVehicles) });
+    const unir = pathname.match(/^\/api\/unir\/stops\/([\w.%:-]{1,60})$/)?.[1];
+    if (unir) return json(200, { arrivals: await unirStop(decodeURIComponent(unir)) });
+    if (pathname === '/api/cp/delays') return json(200, await cached('cp', 25_000, cpDelays));
+    if (pathname === '/api/metro/status') return json(200, { lines: await cached('metro', 3 * 60_000, metroStatus) });
     const file = pathname === '/' ? '/index.html' : pathname;
     if (!FILES.has(file)) return json(404, { error: 'Não encontrado' });
-    send(req, res, 200, TYPES[extname(file)], await readFile(file === '/data.json' && freshData ? freshData : new URL(`./public${file}`, import.meta.url)), 'no-cache');
+    send(req, res, 200, TYPES[extname(file)], await readFile(file.startsWith('/data') ? dataFile(file) : new URL(`./public${file}`, import.meta.url)), file.startsWith('/data') ? 'max-age=3600' : 'no-cache');
   } catch (e) {
     if (e.code === 'ENOENT') return json(404, { error: 'Ficheiro em falta. Corre "npm run data".' });
     console.error(pathname, e.message);
