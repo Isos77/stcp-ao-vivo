@@ -173,6 +173,44 @@ async function cpDelays() {
   return { at, trips };
 }
 
+// ---------- Pontos Volta ----------
+// A lista só existe dentro da página do site. Lê-se quando alguém liga a camada e não vai na imagem Docker.
+const VOLTA_TYPES = { 'ponto-volta': 'auto', 'ponto-de-recolha-manual': 'manual', 'quiosque-volta': 'kiosk' };
+const ENTITIES = { amp: '&', quot: '"', lt: '<', gt: '>', nbsp: ' ' };
+const decode = s => String(s ?? '').replace(/&(?:#(\d+)|(\w+));/g, (all, n, name) => (n ? String.fromCodePoint(+n) : ENTITIES[name] ?? all)).replace(/\s+/g, ' ').trim();
+const median = list => list.sort((a, b) => a - b)[list.length >> 1];
+let voltaLast = null;
+async function voltaPoints() {
+  try {
+    const r = await fetch('https://volta.com.pt/onde-devolver/', { signal: AbortSignal.timeout(30_000) });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const raw = (await r.text()).match(/=\s*(\[\{"id":\d+,"titulo":[\s\S]*?\}\])\s*;/)?.[1];
+    if (!raw) throw new Error('lista não encontrada na página');
+    const towns = new Map();
+    const points = JSON.parse(raw).flatMap(p => {
+      const type = VOLTA_TYPES[p.tipo_slug], name = decode(p.titulo), addr = decode(p.morada);
+      if (!type || !p.lat || !p.lng || /\bteste?\b|do not count|showroom/i.test(name) || /ant[óo]nio loureiro borges/i.test(addr)) return []; // registos de teste e máquinas da sede ou de fornecedores
+      const s = { id: p.id, type, name, addr, zip: p.cp, hours: p.horario, soon: p.brevemente || undefined, lat: p.lat, lon: p.lng };
+      const town = `${p.distrito}|${p.municipio}`;
+      if (!towns.has(town)) towns.set(town, []);
+      towns.get(town).push(s);
+      return [s];
+    });
+    if (points.length < 500) throw new Error(`só ${points.length} pontos`);
+    // Longe de todos os outros do mesmo concelho: a coordenada ou o concelho estão errados na origem
+    for (const list of towns.values()) {
+      if (list.length < 3) continue;
+      const lat = median(list.map(s => s.lat)), lon = median(list.map(s => s.lon));
+      for (const s of list) if (Math.hypot((s.lat - lat) * 111, (s.lon - lon) * 85) > 46) s.doubt = true;
+    }
+    voltaLast = { at: Date.now(), points };
+  } catch (e) {
+    if (!voltaLast) throw e;
+    console.error('Volta falhou, mantém-se a lista anterior:', e.message);
+  }
+  return voltaLast;
+}
+
 // Com REFRESH_HOURS, a rede é atualizada em segundo plano; até lá (ou se falhar) serve-se a que já existe.
 const freshDir = join(tmpdir(), 'stcp-ao-vivo');
 const dataFile = file => (REFRESH_HOURS && existsSync(join(freshDir, file)) ? join(freshDir, file) : new URL(`./public${file}`, import.meta.url));
@@ -204,6 +242,7 @@ createServer(async (req, res) => {
     if (unir) return json(200, { arrivals: await unirStop(decodeURIComponent(unir)) });
     if (pathname === '/api/cp/delays') return json(200, await cached('cp', 25_000, cpDelays));
     if (pathname === '/api/metro/status') return json(200, { lines: await cached('metro', 3 * 60_000, metroStatus) });
+    if (pathname === '/api/volta') return json(200, await cached('volta', 12 * 3_600_000, voltaPoints));
     const file = pathname === '/' ? '/index.html' : pathname;
     if (!FILES.has(file)) return json(404, { error: 'Não encontrado' });
     send(req, res, 200, TYPES[extname(file)], await readFile(file.startsWith('/data') ? dataFile(file) : new URL(`./public${file}`, import.meta.url)), file.startsWith('/data') ? 'max-age=3600' : 'no-cache');

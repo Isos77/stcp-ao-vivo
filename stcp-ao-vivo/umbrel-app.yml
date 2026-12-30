@@ -4,13 +4,13 @@ name: STCP ao vivo
 tagline: Autocarros, metro e comboios do Porto
 icon: https://cdn.jsdelivr.net/gh/Isos77/stcp-ao-vivo@main/public/icon.svg
 category: Automation
-version: "0.7.0"
+version: "0.8.0"
 port: 5178
 description: >-
-  Mapa dos autocarros da STCP e da UNIR em tempo real, com chegadas por paragem, percursos das linhas e paragens favoritas. Inclui o Metro do Porto e os comboios da CP que servem o Porto, com posições estimadas pelo horário.
+  Mapa dos autocarros da STCP e da UNIR em tempo real, com chegadas por paragem, percursos das linhas e paragens favoritas. Inclui o Metro do Porto e os comboios da CP que servem o Porto, com posições estimadas pelo horário. Pode mostrar também os pontos de devolução de embalagens Volta.
 
 
-  Projeto não oficial, sem ligação aos operadores. Usa dados abertos e informação pública da STCP, do Porto Digital, da UNIR, do Metro do Porto e da CP.
+  Projeto não oficial, sem ligação aos operadores. Usa dados abertos e informação pública da STCP, do Porto Digital, da UNIR, do Metro do Porto, da CP e da Volta.
 developer: Isos77
 website: https://github.com/Isos77/stcp-ao-vivo
 submitter: Isos77
@@ -19,7 +19,7 @@ repo: https://github.com/Isos77/stcp-ao-vivo
 support: https://github.com/Isos77/stcp-ao-vivo/issues
 gallery: []
 releaseNotes: >-
-  Os postos de carregamento saíram desta app e têm agora uma só para eles, a Tomada Livre: https://isos77.github.io/tomada-livre/. Aqui ficam os transportes: STCP, UNIR, Metro do Porto e CP.
+  Novidade: pontos de devolução de embalagens Volta no mapa. Liga-os nos botões Automáticos, Manuais e Quiosques, por baixo dos operadores, para veres morada, horário e se estão abertos agora. Também se podem pesquisar e guardar nos favoritos.
 dependencies: []
 path: ""
 defaultUsername: ""

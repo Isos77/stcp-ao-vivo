@@ -34,7 +34,7 @@ let favs = [];
 try { favs = JSON.parse(localStorage.getItem('favs')) ?? []; } catch {}
 
 const map = new maplibregl.Map({
-  container: 'map', center: [-8.615, 41.158], zoom: 12.5, attributionControl: { compact: true, customAttribution: 'Transportes: STCP, Porto Digital, UNIR/TMP via GO Hub da TML (CC BY 4.0), Metro do Porto, CP' }, fadeDuration: 0,
+  container: 'map', center: [-8.615, 41.158], zoom: 12.5, attributionControl: { compact: true, customAttribution: 'Transportes: STCP, Porto Digital, UNIR/TMP via GO Hub da TML (CC BY 4.0), Metro do Porto, CP. Pontos Volta: volta.com.pt' }, fadeDuration: 0,
   style: `https://tiles.openfreemap.org/styles/${dark ? 'dark' : 'positron'}`,
 });
 map.addControl(new maplibregl.NavigationControl({ showCompass: false }), 'top-right');
@@ -57,6 +57,78 @@ function nextStops(bus) {
     if (extra < min) { min = extra; best = i; }
   }
   return ids.slice(best, best + 6);
+}
+
+// ---------- Pontos Volta ----------
+const VOLTA = { auto: { name: 'Ponto automático', letter: 'A', color: '#6a3fb5' }, manual: { name: 'Ponto manual', letter: 'M', color: '#0b7a75' }, kiosk: { name: 'Quiosque', letter: 'Q', color: '#b0307a' } };
+let voltaOn = new Set(), volta = null, voltaAt = 0, voltaTried = 0, voltaDrawn = 0;
+try { voltaOn = new Set((JSON.parse(localStorage.getItem('volta')) ?? []).filter(t => VOLTA[t])); } catch {}
+
+async function loadVolta() {
+  if (!voltaOn.size && !favs.some(id => id.startsWith('volta:'))) return;
+  if (Date.now() - voltaAt > 12 * 3_600_000 && Date.now() - voltaTried > 60_000) {
+    voltaTried = Date.now();
+    try {
+      const r = await fetch('/api/volta');
+      if (!r.ok) throw new Error(r.status);
+      volta = new Map((await r.json()).points.map(p => [String(p.id), p]));
+      voltaAt = Date.now();
+      drawVolta(); render();
+    } catch (e) { console.warn('Pontos Volta indisponíveis', e); voltaTried -= 30_000; render(); }
+  }
+  if (volta && Date.now() - voltaDrawn > 60_000) drawVolta(); // abrem e fecham com o passar das horas
+}
+
+// "Seg-Sáb: 09:00 - 13:00, 15:00 - 19:00 | Dom: 09:00 - 12:00" -> uma lista de [abre, fecha] em minutos por dia
+const DAYS = ['Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb', 'Dom'];
+function voltaWeek(p) {
+  if (p.week) return p.week;
+  const week = DAYS.map(() => []);
+  for (const part of (p.hours ?? '').split('|')) {
+    const [, from, to, times] = part.trim().match(/^(\S{3})(?:-(\S{3}))?: (.+)$/) ?? [];
+    const a = DAYS.indexOf(from), b = to ? DAYS.indexOf(to) : a;
+    if (a < 0 || b < 0) continue;
+    const spans = [...times.matchAll(/(\d\d):(\d\d) - (\d\d):(\d\d)/g)].map(m => { const start = m[1] * 60 + +m[2], end = m[3] * 60 + +m[4]; return [start, end > start ? end : end + 1440]; });
+    for (let d = a; ; d = (d + 1) % 7) { week[d].push(...spans); if (d === b) break; }
+  }
+  return (p.week = week);
+}
+const zoneClock = zone => new Intl.DateTimeFormat('en-GB', { timeZone: zone, weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+const voltaClocks = [zoneClock('Europe/Lisbon'), zoneClock('Atlantic/Azores')];
+function localNow(p) {
+  const t = Object.fromEntries(voltaClocks[p.lon < -20 ? 1 : 0].formatToParts(Date.now() + clockSkew).map(x => [x.type, x.value]));
+  return { day: ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].indexOf(t.weekday), min: t.hour * 60 + +t.minute };
+}
+const hhmm = m => `${String(Math.floor(m / 60) % 24).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
+function voltaOpen(p, now = localNow(p)) {
+  const week = voltaWeek(p), { day, min } = now;
+  if (p.soon) return { open: false, text: 'Abre brevemente' };
+  if (!week.some(d => d.length)) return { open: null, text: 'Horário não indicado' };
+  const span = week[day].find(([a, b]) => min >= a && min < b) ?? week[(day + 6) % 7].map(([a, b]) => [a - 1440, b - 1440]).find(([, b]) => min < b);
+  if (span) return { open: true, text: span[1] - span[0] >= 1439 ? 'Aberto' : `Aberto até às ${hhmm(span[1])}` };
+  for (let i = 0; i < 8; i++) {
+    const start = Math.min(...week[(day + i) % 7].map(s => s[0]).filter(a => i || a > min));
+    if (start < Infinity) return { open: false, text: `Fechado. Abre ${i === 0 ? '' : i === 1 ? 'amanhã ' : `${DAYS[(day + i) % 7].toLowerCase()}. `}às ${hhmm(start)}` };
+  }
+}
+
+function drawVolta() {
+  if (!volta || !map.getSource('volta')) return;
+  voltaDrawn = Date.now();
+  const clocks = [localNow({ lon: 0 }), localNow({ lon: -28 })], chosen = view.type === 'volta' ? view.id : null;
+  map.getSource('volta').setData(fc([...volta].filter(([id, p]) => voltaOn.has(p.type) || id === chosen)
+    .map(([id, p]) => point(p.lon, p.lat, { id, icon: `volta-${p.type}`, name: p.name, shut: voltaOpen(p, clocks[p.lon < -20 ? 1 : 0]).open === false, on: id === chosen }))));
+}
+
+// Quadrados com letra, para não se confundirem com os veículos
+function voltaIcons() {
+  for (const [type, { letter, color }] of Object.entries({ ...VOLTA, cluster: { letter: '', color: '#4a4458' } })) {
+    const c = document.createElement('canvas'), g = c.getContext('2d');
+    c.width = c.height = 52;
+    g.beginPath(); g.roundRect(3, 3, 46, 46, 12); g.fillStyle = color; g.fill(); g.lineWidth = 4; g.strokeStyle = '#fff'; g.stroke();
+    g.fillStyle = '#fff'; g.font = 'bold 30px system-ui, sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(letter, 26, 28);
+    map.addImage(`volta-${type}`, g.getImageData(0, 0, 52, 52), { pixelRatio: 2 });
+  }
 }
 
 // ---------- Mapa ----------
@@ -268,6 +340,9 @@ function setupLayers() {
   map.addImage('bus-direction', g.getImageData(0, 0, 32, 32), { sdf: true, pixelRatio: 2 });
 
   for (const s of ['route', 'stops', 'route-stops', 'buses']) map.addSource(s, { type: 'geojson', data: fc([]) });
+  voltaIcons();
+  map.addSource('volta', { type: 'geojson', data: fc([]), cluster: true, clusterMaxZoom: 11, clusterRadius: 45 });
+  drawVolta();
   drawStops();
 
   const ink = dark ? '#dfe6ec' : '#33414e', paper = dark ? '#171c22' : '#ffffff';
@@ -276,14 +351,17 @@ function setupLayers() {
   map.addLayer({ id: 'stops', type: 'circle', source: 'stops', minzoom: 14, paint: stopPaint });
   map.addLayer({ id: 'route-stops', type: 'circle', source: 'route-stops', paint: { ...stopPaint, 'circle-radius': ['case', ['get', 'on'], 11, 5], 'circle-color': ['case', ['get', 'on'], dark ? '#7bb8f0' : '#0f5fa8', paper] } });
   map.addLayer({ id: 'stop-names', type: 'symbol', source: 'stops', minzoom: 15.5, layout: { 'text-field': ['get', 'name'], 'text-font': ['Noto Sans Regular'], 'text-size': 12, 'text-anchor': 'top', 'text-offset': [0, .8] }, paint: { 'text-color': ink, 'text-halo-color': paper, 'text-halo-width': 1.5 } });
+  map.addLayer({ id: 'volta-clusters', type: 'symbol', source: 'volta', filter: ['has', 'point_count'], layout: { 'icon-image': 'volta-cluster', 'icon-size': 1.15, 'icon-allow-overlap': true, 'text-field': ['get', 'point_count_abbreviated'], 'text-font': ['Noto Sans Bold'], 'text-size': 11, 'text-allow-overlap': true }, paint: { 'text-color': '#ffffff' } });
+  map.addLayer({ id: 'volta', type: 'symbol', source: 'volta', filter: ['!', ['has', 'point_count']], layout: { 'icon-image': ['get', 'icon'], 'icon-size': ['case', ['get', 'on'], 1.5, 1], 'symbol-sort-key': ['case', ['get', 'on'], 1, 0], 'icon-allow-overlap': true, 'text-field': ['step', ['zoom'], '', 15, ['get', 'name']], 'text-font': ['Noto Sans Bold'], 'text-size': 11, 'text-anchor': 'top', 'text-offset': [0, 1.2], 'text-optional': true }, paint: { 'icon-opacity': ['case', ['get', 'on'], 1, ['get', 'shut'], .45, 1], 'text-color': ink, 'text-halo-color': paper, 'text-halo-width': 1.5 } });
   map.addLayer({ id: 'buses', type: 'circle', source: 'buses', paint: { 'circle-radius': ['case', ['get', 'on'], 17, 13], 'circle-color': ['case', ['get', 'est'], '#ffffff', ['get', 'color']], 'circle-stroke-color': ['case', ['get', 'est'], ['get', 'color'], ['get', 'on'], ink, '#ffffff'], 'circle-stroke-width': ['case', ['get', 'est'], 3.5, ['get', 'on'], 3, 1.5] } });
   map.addLayer({ id: 'bus-names', type: 'symbol', source: 'buses', layout: { 'icon-image': 'bus-direction', 'icon-rotate': ['get', 'bearing'], 'icon-rotation-alignment': 'map', 'icon-offset': [0, -18], 'icon-allow-overlap': true, 'icon-ignore-placement': true, 'text-field': ['get', 'name'], 'text-font': ['Noto Sans Bold'], 'text-size': ['case', ['>', ['length', ['get', 'name']], 3], 9.5, 11], 'text-allow-overlap': true, 'text-ignore-placement': true }, paint: { 'icon-color': ['get', 'color'], 'text-color': ['get', 'text'] } });
 
-  const hits = ['buses', 'route-stops', 'stops'];
+  const hits = ['buses', 'volta', 'volta-clusters', 'route-stops', 'stops'];
   map.on('click', e => {
     const hit = map.queryRenderedFeatures([[e.point.x - 6, e.point.y - 6], [e.point.x + 6, e.point.y + 6]], { layers: hits });
     const f = hits.map(l => hit.find(x => x.layer.id === l)).find(Boolean);
-    if (f) go({ type: f.layer.id === 'buses' ? 'bus' : 'stop', id: String(f.properties.id) }, false);
+    if (f?.layer.id === 'volta-clusters') map.getSource('volta').getClusterExpansionZoom(f.properties.cluster_id).then(zoom => map.easeTo({ center: f.geometry.coordinates, zoom, animate: !still.matches }));
+    else if (f) go({ type: { buses: 'bus', volta: 'volta' }[f.layer.id] ?? 'stop', id: String(f.properties.id) }, false);
   });
   map.on('mousemove', e => { map.getCanvas().style.cursor = map.queryRenderedFeatures(e.point, { layers: hits }).length ? 'pointer' : ''; });
 }
@@ -296,10 +374,11 @@ function go(next, move = true) {
   view = next; viewToken++;
   if (view.type === 'bus') { const b = buses.find(x => x.id === view.id); view.route = b?.route; view.fleet = b?.fleet; }
   const ps = drawRoute();
-  dirty = true; render();
+  dirty = true; drawVolta(); render();
   content.scrollTop = 0;
   if (!move) return;
   if (view.type === 'stop') { const s = net.stops[view.id]; fly(s.lon, s.lat, 16); }
+  if (view.type === 'volta') { const p = volta?.get(view.id); if (p) fly(p.lon, p.lat, 16); }
   if (view.type === 'bus') { const b = buses.find(x => x.id === view.id); if (b) fly(b.lon, b.lat, 15); }
   if (view.type === 'line' && ps.length) {
     const box = new maplibregl.LngLatBounds();
@@ -314,10 +393,31 @@ const stopLabel = id => `${feeds[opOf(net.stops[id])].label} ${stopCode(id)}`.tr
 const stopLines = s => { const all = s.routes.map(r => route(r).name); return all.slice(0, 12).join(', ') + (all.length > 12 ? ` e mais ${all.length - 12}` : ''); };
 const stopRow = id => `<button class="row" data-go="stop" data-id="${esc(id)}"><span class="grow">${esc(net.stops[id].name)}<br><span class="soft">${esc(stopLabel(id))} · ${esc(stopLines(net.stops[id]))}</span></span></button>`;
 
+const pin = type => `<span class="pin" style="--c:${VOLTA[type].color}">${VOLTA[type].letter}</span>`;
+const voltaRow = p => { const o = voltaOpen(p); return `<button class="row" data-go="volta" data-id="${esc(p.id)}">${pin(p.type)}<span class="grow">${esc(p.name)}<br><span class="soft">${esc(p.addr)}</span><br><span class="soft ${o.open ? 'ok' : ''}">${esc(o.text)}</span></span></button>`; };
+function voltaHome() {
+  if (!voltaOn.size) return '';
+  const top = '<h3>Pontos Volta</h3>';
+  if (!volta) return `${top}<p class="soft note">${voltaTried > Date.now() - 29_000 ? 'A carregar…' : 'Não foi possível obter os pontos. Nova tentativa dentro de segundos.'}</p>`;
+  return `${top}<p class="soft note">${[...voltaOn].map(t => `${pin(t)}${VOLTA[t].name}`).join('<br>')}</p><p class="soft note">Os esbatidos estão fechados agora. Toca num ponto para veres morada e horário.</p>`;
+}
+
+function renderVolta() {
+  const p = volta?.get(view.id);
+  if (!p) { content.innerHTML = `${back}<p>Este ponto já não consta da lista.</p>`; return; }
+  const id = `volta:${p.id}`, o = voltaOpen(p), to = p.doubt ? `${p.name}, ${p.addr}` : `${p.lat},${p.lon}`;
+  content.innerHTML = `${back}<div class="top">${pin(p.type)}<div class="grow"><h2>${esc(p.name)}</h2><span class="soft">${VOLTA[p.type].name} Volta</span></div><button class="link" data-fav="${esc(id)}">${favs.includes(id) ? 'Remover favorito' : 'Guardar'}</button></div>
+    <p>${esc(p.addr)}${p.zip && !p.addr.includes(p.zip) ? `, ${esc(p.zip)}` : ''}</p>
+    ${p.doubt ? '<p class="late">Na lista da Volta, a posição no mapa não condiz com o concelho deste ponto. Confirma a morada antes de ires.</p>' : ''}
+    <p class="${o.open ? 'ok' : ''}"><strong>${esc(o.text)}</strong></p>
+    <p class="soft">${esc(p.hours ?? '').split('|').join('<br>')}</p><p class="soft">Horário publicado pela Volta. Pode ser diferente em feriados.</p>
+    <p><a href="https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(to)}" target="_blank" rel="noopener">Direções no Google Maps</a></p>`;
+}
+
 function render() {
   const q = plain($('#search').value.trim());
   if (q) return renderSearch(q);
-  ({ home: renderHome, line: renderLine, bus: renderBus, stop: renderStop })[view.type]();
+  ({ home: renderHome, line: renderLine, bus: renderBus, stop: renderStop, volta: renderVolta })[view.type]();
 }
 
 const lineIds = () => Object.keys(net.routes).filter(id => shows(opOf(net.routes[id]))).sort((a, b) => route(a).name.localeCompare(route(b).name, 'pt', { numeric: true }));
@@ -325,8 +425,8 @@ const lineIds = () => Object.keys(net.routes).filter(id => shows(opOf(net.routes
 function renderHome() {
   const count = {};
   buses.forEach(b => { count[b.route] = (count[b.route] ?? 0) + 1; });
-  const active = lineIds().filter(id => count[id]), known = favs.filter(id => net.stops[id]);
-  content.innerHTML = `<h3>Paragens favoritas</h3>${known.map(stopRow).join('') || '<p class="soft">Abre uma paragem e guarda-a para a teres aqui.</p>'}
+  const active = lineIds().filter(id => count[id]), known = favs.filter(id => net.stops[id]), voltaFavs = favs.flatMap(id => (id.startsWith('volta:') && volta?.get(id.slice(6))) || []);
+  content.innerHTML = `<h3>Paragens favoritas</h3>${known.map(stopRow).join('') || '<p class="soft">Abre uma paragem e guarda-a para a teres aqui.</p>'}${voltaFavs.length ? `<h3>Pontos Volta favoritos</h3>${voltaFavs.map(voltaRow).join('')}` : ''}${voltaHome()}
     ${Object.keys(feeds).filter(shows).map(op => `<h3>${timed(op) ? `Linhas ${SITES[op][0]}` : `Linhas ${feeds[op].label} a circular agora`}</h3>${notes(op)}
     <div class="lines">${(timed(op) ? lineIds() : active).filter(id => opOf(net.routes[id]) === op).map(id => `<button data-go="line" data-id="${esc(id)}" title="${esc(route(id).long)}" style="padding:0">${badge(route(id))}</button>`).join('') || '<p class="soft">Sem autocarros localizados neste momento.</p>'}</div>`).join('')}`;
 }
@@ -335,7 +435,9 @@ function renderSearch(q) {
   const lines = lineIds().filter(id => plain(`${id} ${route(id).name} ${route(id).long}`).includes(q)).slice(0, 8);
   const stops = Object.keys(net.stops).filter(id => shows(opOf(net.stops[id])) && plain(`${net.stops[id].name} ${id}`).includes(q))
     .sort((a, b) => (plain(b) === q) - (plain(a) === q) || net.stops[a].name.localeCompare(net.stops[b].name, 'pt')).slice(0, 25);
-  content.innerHTML = lines.map(id => `<button class="row" data-go="line" data-id="${esc(id)}">${badge(route(id))}<span class="grow">${esc(route(id).long)}</span></button>`).join('') + stops.map(stopRow).join('')
+  const points = [...(volta?.values() ?? [])].filter(p => voltaOn.has(p.type) && plain(`${p.name} ${p.addr} ${p.zip}`).includes(q))
+    .map(p => [p, dist([p.lon, p.lat], map.getCenter().toArray())]).sort((a, b) => a[1] - b[1]).slice(0, 15).map(x => x[0]); // primeiro os mais próximos do centro do mapa
+  content.innerHTML = lines.map(id => `<button class="row" data-go="line" data-id="${esc(id)}">${badge(route(id))}<span class="grow">${esc(route(id).long)}</span></button>`).join('') + stops.map(stopRow).join('') + (points.length ? `<h3>Pontos Volta</h3>${points.map(voltaRow).join('')}` : '')
     || '<p class="soft">Nada encontrado. Experimenta o número da linha, o nome da paragem ou o código dela.</p>';
 }
 
@@ -445,6 +547,7 @@ function show() {
 
 async function refresh() {
   const due = Object.keys(feeds).filter(shows).map(op => feeds[op]).filter(f => Date.now() - f.tried > f.poll - 500);
+  loadVolta(); // não atrasa os transportes
   await Promise.all(due.map(fetchFeed));
   show();
 }
@@ -469,6 +572,16 @@ function loadNet(op) {
 const favPrefix = { unir: 'prg:', metro: 'metro:', cp: 'cp:' };
 const loadNeeded = () => Promise.all(Object.keys(favPrefix).filter(op => shows(op) || favs.some(id => id.startsWith(favPrefix[op]))).map(loadNet));
 
+for (const input of document.querySelectorAll('#volta input')) {
+  input.checked = voltaOn.has(input.value);
+  input.addEventListener('change', () => {
+    if (input.checked) voltaOn.add(input.value); else voltaOn.delete(input.value);
+    try { localStorage.setItem('volta', JSON.stringify([...voltaOn])); } catch {}
+    if (!net) return;
+    drawVolta(); loadVolta(); render();
+  });
+}
+
 for (const input of document.querySelectorAll('#ops input')) {
   input.checked = input.value === mode;
   input.addEventListener('change', async () => {
@@ -480,7 +593,7 @@ for (const input of document.querySelectorAll('#ops input')) {
     if (mode !== input.value) return; // entretanto escolheu-se outro
     drawStops();
     const current = view.type === 'stop' ? net.stops[view.id] : net.routes[view.type === 'line' ? view.id : view.route];
-    if (view.type !== 'home' && !shows(opOf(current))) go({ type: 'home' });
+    if (view.type !== 'home' && view.type !== 'volta' && !shows(opOf(current))) go({ type: 'home' });
     await refresh();
   });
 }

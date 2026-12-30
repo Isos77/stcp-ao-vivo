@@ -6,6 +6,8 @@ Na UNIR, nem todos os autocarros enviam sempre a localização, sobretudo em Gai
 
 Os postos de carregamento de veículos elétricos estão numa app à parte: [Tomada Livre](https://github.com/Isos77/tomada-livre).
 
+Pode mostrar também os pontos de devolução de embalagens Volta, com morada e horário. A camada vem desligada e o servidor só vai buscar a lista ao site da Volta quando a ligas.
+
 ## Usar
 
 Requer Node 20 ou superior. Não há dependências para instalar.
@@ -29,6 +31,7 @@ Volta a correr `npm run data` quando a STCP mudar linhas ou paragens.
 | Site do Metro do Porto | Horários (GTFS) e estado das linhas, lido da página inicial |
 | GTFS da CP, com traçados de [cp-gtfs-enhanced](https://github.com/joaodcp/cp-gtfs-enhanced) (OpenStreetMap) | Linhas, estações e horários dos comboios |
 | `rt.gtfs.baguette.pirnet.si` | Atrasos da CP (feed comunitário, não oficial) |
+| `volta.com.pt/onde-devolver` | Pontos Volta, lidos da página no máximo de 12 em 12 horas (sem API, pode mudar) |
 | OpenFreeMap / OpenStreetMap | Mapa de base |
 
 ## Estrutura
